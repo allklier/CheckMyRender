@@ -43,20 +43,33 @@ def test_latest_version_folder(tmp_path):
     assert sel["notices"] == []
 
 
-def test_non_conforming_and_empty_folders_are_notices(tmp_path):
-    d = vfolders(tmp_path / "FULL", "003", "004")
-    (d / "SHOT_v009").mkdir()                                         # render not there yet
-    write_seq(d / "SHOT_v008", prefix="a.", numbers=[1])               # two sequences in one
+def test_unusable_older_folders_are_notices(tmp_path):
+    d = vfolders(tmp_path / "FULL", "003", "010")
+    (d / "SHOT_v009").mkdir()                                         # older, empty
+    write_seq(d / "SHOT_v008", prefix="a.", numbers=[1])               # older, two sequences
     write_seq(d / "SHOT_v008", prefix="b.", numbers=[1])
     vfolders(d, "05_old")                                             # not the convention
     sel = pick_input(inp(d), JOB)
-    assert sel["picked"] == "SHOT_v004"
+    assert sel["picked"] == "SHOT_v010"
     msgs = {n["file"]: n["message"] for n in sel["notices"]}
     assert set(msgs) == {"SHOT_v009", "SHOT_v008", "SHOT_v05_old"}
     assert "no EXR frames" in msgs["SHOT_v009"] and "not considered" in msgs["SHOT_v009"]
     assert "several sequences" in msgs["SHOT_v008"]
     assert "does not match job.folder_regex" in msgs["SHOT_v05_old"]
     assert all(n["severity"] == "WARN" for n in sel["notices"])
+
+
+@pytest.mark.parametrize("make_bad", ["empty", "two_sequences"])
+def test_unusable_newest_folder_is_an_error_never_a_fallback(tmp_path, make_bad):
+    """User decision 2026-11-30: only the latest version is QC'd; never fall back to an older one."""
+    d = vfolders(tmp_path / "FULL", "003", "004")
+    if make_bad == "empty":
+        (d / "SHOT_v009").mkdir()
+    else:
+        write_seq(d / "SHOT_v009", prefix="a.", numbers=[1])
+        write_seq(d / "SHOT_v009", prefix="b.", numbers=[1])
+    with pytest.raises(ConfigError, match=r"newest version folder SHOT_v009 \(version 9\).*does not fall back.*version 4"):
+        pick_input(inp(d), JOB)
 
 
 def test_folder_and_file_versions_must_agree(tmp_path):
