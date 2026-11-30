@@ -23,4 +23,5 @@ timing:
     - {type: slate, frames: 1}
     - {type: program}
   tail_layout: []
-  program_duration_frames: 151      # picture frames without the slate (null = not checked)
+  # REQUIRED on every shot job (catches aborted renders; profile timing.frame_count tolerance 0):
+  program_duration_frames: 151      # picture frames without the slate

@@ -164,7 +164,10 @@ class Black(Check):
   how many); sequence.headers names the frames.
 - Known limits: per-finding WAIVERS on sequences cannot fingerprint (waivers.Fingerprinter opens the
   path with ffmpeg as a movie): matching fails = "content changed"; category waivers work. DPX and
-  other formats: not supported (needs a header reader). Slate checks are file-only. Report path is
+  other formats: not supported (needs a header reader). Slate checks run on sequences
+  (D27 addendum; checks/slate/CLAUDE.md "EXR sequences"); `sequence.parse_arg/open_sequence`
+  take `exts=` (default EXR only); `IMAGE_EXTS` (.exr .jpg .jpeg .png .tif .tiff) is used for
+  the job's OFFLINE only (no headers for non-EXR); finals and mattes stay EXR. Report path is
   the argument as given (folder, pattern or frame), `files[].sequence` has the display pattern.
 
 ## Analysis tier (D39; built 2026-11-30) - `analysis.py`, `checks/nonfinite.py`
@@ -260,6 +263,17 @@ class DarkFringe(AnalysisCheck):
   mattes}, used {input: [check ids]}}` only when the job file has `inputs:`; "used" = checks that
   declare the input and ended with a result other than SKIPPED/ERROR (engine `inputs_used` per
   file, merged by build_report). Also `files[].sequence` (summary) for sequences.
+- Frame offsets (D38 addendum, built 2026-11-30): `inputs.offline.offset` and per matte
+  `offset` (integer, may be negative). Meaning: render frame = input frame + offset, by frame
+  NUMBER (a movie: its file frame index). Not given = None (pairing uses 0; the measurements
+  then report INFO with the measured value). `MatteInput.pair` is an INSTANCE method now
+  (reads self.offset): EXR final number R pairs matte number R - offset; movie final file
+  frame i pairs matte first + i - offset. Measured by offline.colour (shot mapping,
+  checks/offline/CLAUDE.md) and `inputs.matte_offset` (comp/CLAUDE.md "Matte offsets").
+- Offline image sequences: an `inputs.offline.file` that `inputs.is_image_sequence` accepts
+  (folder, `#`, printf `%0Nd`, or an IMAGE_EXTS suffix) is scanned with
+  `open_sequence(read_headers=False, exts=IMAGE_EXTS)` at config time (no frames / wrong type
+  = ConfigError); the `offline` dict gets `sequence: bool` and `offset`.
 
 ## job.yaml as the entry point (D31; report schema 1.4)
 - Job file (`config.JOB_SCHEMA`, `job_version: 1`): sections `job` / `deliverables` / `slate`

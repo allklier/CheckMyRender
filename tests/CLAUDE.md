@@ -228,6 +228,23 @@ user namespaces are missing (they run on the dev machine: bubblewrap 0.9.0). Nev
 test at a network mount. `CMR_DEV_ALLOW_UNSANDBOXED=1` is set only inside tests that need cmr
 to run with a writable "protected" folder (guards).
 
+## Slates on EXR sequences, offsets, offline sequences (D27/D38 addenda, 2026-11-30)
+- `python tests/slate/make_exr_slate.py OUTDIR [--size 4096x2304] [--frames 12] [--defect NAME]`
+  (numpy, Pillow, ffmpeg; PYTHONPATH=src for cmr's colour matrix): fictional comp slate on
+  frame 1000 of `XYZ_010_020_v008.####.exr` (S-Gamut3.Cine linear, RGB half ZIP16) + flat
+  picture frames (hard links). Defects: wrong_version, wrong_range, wrong_handles, wrong_shot,
+  old_date. `tests/test_slate_exr_media.py` (slow; needs tesseract via CMR_TESSERACT or PATH,
+  skipped without): clean passes and each defect = exactly one slate.content FAIL on the
+  right field at 4096x2304 and 1920x1080; version from a version folder (folder_regex); the
+  `templates/comp_job` set end to end (input pick, JPEG offline, matte offset). Runtime ~35 s.
+  Media under $CMR_TEST_MEDIA/exr_slate. Tesseract on the dev machine: the analysis env's
+  conda-forge tesseract 5.5.2 (not on PATH; set CMR_TESSERACT).
+- `tests/unit/test_slate_exr.py` (no OCR; smoke): integer/regex/date rules, regex rendering,
+  template validation, pixel boxes, media/folder tokens, display conversion values, drawbox.
+- `tests/comp/test_matte_offset.py`, offsets/offline-sequence cases in
+  `tests/unit/test_job_inputs.py` and `tests/test_offline_colour_media.py` (detail in the
+  folder docs).
+
 ## Sequences, analysis tier, job inputs (D5, D39, D38) - tests
 - `tests/unit/test_sequence.py` (no decode): EXR header reader on header-only files from
   `tests/unit/exr_bytes.py` (fields, BCD timecode, bad magic, cut short, long header) and on an
