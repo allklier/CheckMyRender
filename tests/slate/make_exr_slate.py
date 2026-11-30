@@ -44,8 +44,6 @@ FOOTER = "Fictional Pictures Ltd  |  qc@example.com  |  www.example.com"
 THUMB = (0.72, 0.06, 0.95, 0.36)      # x0, y0, x1, y1 (fractions)
 FOOTER_Y = 0.93
 LINEAR_BG, LINEAR_LABEL, LINEAR_VALUE = 0.004, 0.1, 1.0
-# template ignore_regions that cover the thumbnail and the footer (tests/slate/exr_slate.yaml)
-IGNORE = [{"x0": 0.70, "y0": 0.03, "x1": 0.98, "y1": 0.40}, {"x0": 0.0, "y0": 0.89, "x1": 1.0, "y1": 1.0}]
 
 
 def slate_values(n_picture: int, defects=(), date: str | None = None) -> dict:

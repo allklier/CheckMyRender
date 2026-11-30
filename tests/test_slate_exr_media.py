@@ -1,7 +1,7 @@
 """Slate checks on EXR sequences (D27 addendum), end to end: synthetic scene-linear S-Gamut3.Cine
 slates (tests/slate/make_exr_slate.py, fictional values) at 4096x2304 and 1920x1080, 1-frame
 slate + 12 picture frames, the aligned label/value template with ignored thumbnail and footer
-(tests/slate/exr_slate.yaml). Clean = no slate problem; each planted error is caught by
+(templates/comp_job/slates/comp_slate.yaml). Clean = no slate problem; each planted error is caught by
 slate.content. Needs numpy, Pillow, ffmpeg and tesseract (CMR_TESSERACT or PATH): skipped
 cleanly without."""
 import json
@@ -51,7 +51,7 @@ def media(tmp_path_factory):
             "slate.content": {"slate": "${spec.slate}", "job": "${spec.job}", "tesseract": TESS,
                               "deliverables": None,
                               "date": {"mode": "window", "window_days": 30, "severity": "fail"}}}}))
-    shutil.copy(HERE / "slate" / "exr_slate.yaml", cfg / "slate.yaml")
+    shutil.copy(HERE.parent / "templates" / "comp_job" / "slates" / "comp_slate.yaml", cfg / "slate.yaml")
     (cfg / "job.yaml").write_text(yaml.safe_dump({
         "job_version": 1, "job": {"id": "exr_slate_test", "project": "9876_FictionalFilm",
                                   "handles": "8/8"},
@@ -132,3 +132,53 @@ def test_version_from_the_version_folder(media, tmp_path):
     assert "'8', expected '007'" in got["VERSION"]["message"]
     assert "_v007_" in got["FILE NAME"]["message"]
     assert out["008"] == []
+
+
+@pytest.mark.slow
+def test_comp_job_template_set_end_to_end(media, tmp_path):
+    """templates/comp_job as a user would fill it in: the latest version folder picked by
+    `input:`, a JPEG offline sequence with offset, an EXR matte with offset 1. Every check of
+    the shipped profile runs or SKIPs (analysis tier missing) without ERROR; the clean slate
+    passes."""
+    import numpy as np
+    from PIL import Image
+    files, _ = media
+    src = files[("2k", "clean")]
+    job_dir = tmp_path / "job"
+    shutil.copytree(HERE.parent / "templates" / "comp_job", job_dir)
+    full = tmp_path / "FULL"
+    for v in ("007", "008"):                      # v008 is the latest: holds the clean slate
+        d = full / f"XYZ_010_020_v{v}"
+        d.mkdir(parents=True)
+        for f in src.parent.iterdir():
+            os.link(f, d / f.name)
+    (tmp_path / "ref").mkdir()
+    for n in range(1001, 1005):
+        Image.fromarray(np.full((54, 96, 3), 120, np.uint8)).save(tmp_path / "ref" / f"XYZ_010_020_ref{n}.jpg")
+    (tmp_path / "mattes").mkdir()
+    for n in range(1000, 1012):
+        (tmp_path / "mattes" / f"comp_matte_v01.{n:06d}.exr").write_bytes(
+            (src.parent / f"XYZ_010_020_v008.{n + 1:04d}.exr").read_bytes())
+    spec = yaml.safe_load((job_dir / "spec_comp_exr.yaml").read_text())
+    spec["video"].update(width=1920, height=1080)
+    spec["timing"]["program_duration_frames"] = 12
+    (job_dir / "spec_comp_exr.yaml").write_text(yaml.safe_dump(spec))
+    job = yaml.safe_load((job_dir / "job.yaml").read_text())
+    job["input"]["folder"] = str(full)
+    job["inputs"]["offline"]["file"] = str(tmp_path / "ref" / "XYZ_010_020_ref####.jpg")
+    job["inputs"]["mattes"][0].update(folder=str(tmp_path / "mattes"), channel="R")
+    (job_dir / "job.yaml").write_text(yaml.safe_dump(job))
+    prof = yaml.safe_load((job_dir / "profile_comp_qc.yaml").read_text())
+    for k in ("slate.present", "slate.consistency", "slate.content"):
+        prof["checks"][k]["tesseract"] = TESS
+    (job_dir / "profile_comp_qc.yaml").write_text(yaml.safe_dump(prof))
+    main(["check", "--job", str(job_dir / "job.yaml")])
+    rep = json.loads((job_dir / "reports" / "cmr_report_latest.json").read_text())
+    assert rep["input"]["version"] == 8
+    fs = rep["files"][0]["findings"]
+    assert not [f for f in fs if f["severity"] == "ERROR"], [(f["check_id"], f["message"]) for f in fs
+                                                              if f["severity"] == "ERROR"]
+    assert not problems(fs), [(f["check_id"], f["message"]) for f in problems(fs)]
+    ran = {f["check_id"] for f in fs}
+    assert {"slate.present", "slate.content", "offline.colour", "inputs.matte_offset",
+            "comp.dark_fringe", "sequence.frames", "filename"} <= ran

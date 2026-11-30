@@ -1,0 +1,48 @@
+# =====================================================================================
+# JOB FILE TEMPLATE - comp QC of an EXR sequence (slate, offline, mattes)
+# =====================================================================================
+# Copy this folder per shot (or per job), EDIT the marked lines, then in this folder:
+#   cmr check                 (checks the latest version folder, see `input:`)
+#   cmr check /path/SHOT_v008/SHOT_v008.####.exr     (one render; wins over `input:`)
+# Needs: tesseract (slate checks), the analysis tier for offline/comp/matte checks
+# (install.sh --with-analysis); without it those checks are SKIPPED with a note.
+# Files: spec_comp_exr.yaml (technical facts), profile_comp_qc.yaml (which checks),
+#        slates/comp_slate.yaml (slate layout + what each field must say).
+# =====================================================================================
+job_version: 1
+spec: spec_comp_exr.yaml
+profile: profile_comp_qc.yaml
+waivers: waivers.yaml
+output: reports
+
+job:
+  id: xyz_010_020                     # EDIT: short id for reports and waivers
+  project: 9876_FictionalFilm         # EDIT: slate PROJECT must say this
+  handles: "8/8"                      # EDIT: slate HANDLES (head/tail)
+
+# Which render to check: the latest version folder (SHOT_v007, SHOT_v008, ... each holding one
+# EXR sequence; version from the spec's job.folder_regex). EDIT folder and pattern.
+input:
+  folder: /path/to/job/FULL           # EDIT
+  pattern: "XYZ_010_020_v*"           # EDIT: glob of the version folder names
+  kind: sequence
+  pick: latest
+
+slate:
+  template: slates/comp_slate.yaml
+  # expect: {DESCRIPTION: "..."}      # per-field overrides (blank = not checked)
+
+# Extra inputs (D38). Paths relative to this file or absolute; they must exist.
+inputs:
+  offline:
+    # The editorial reference: a movie or an image sequence. A sequence may have no separator
+    # before the number (XYZ_010_020_ref1001.jpg): give it as a pattern, one frame or a folder.
+    file: /path/to/ref/XYZ_010_020_ref####.jpg     # EDIT
+    colour: lin_sgamut3cine           # EDIT: what its code values mean (rec709 = display)
+    # render frame = offline frame + offset: here the reference starts at 1001 = render 1009
+    # (8-frame head handle). Leave it out to have cmr report the measured offset (INFO).
+    offset: 8
+  mattes:
+    # Comp mattes (EXR); render frame = matte frame + offset. Here the slate was inserted after
+    # the comp, so render 1001 = matte 1000. inputs.matte_offset measures it and warns.
+    - {folder: /path/to/precomp/mattes, pattern: "comp_matte_v01.######.exr", channel: A, offset: 1}   # EDIT

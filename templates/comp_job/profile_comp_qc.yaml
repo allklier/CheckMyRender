@@ -1,0 +1,40 @@
+# =====================================================================================
+# PROFILE TEMPLATE - comp QC of an EXR sequence: sequence integrity, slate, offline colour,
+# comp edges with mattes, matte offset check. Rules only; job facts come from the spec/job.
+# A check without `severity` FAILS by default: comp/offline checks are set to WARN ("check").
+# =====================================================================================
+profile_version: 1
+name: comp_qc
+description: Comp EXR sequence with a 1-frame slate, offline reference and comp mattes.
+checks:
+  filename: {job: "${spec.job}"}
+  timing.frame_count: {timing: "${spec.timing}", tolerance_frames: 0}
+  timing.layout: {timing: "${spec.timing}"}
+  video.resolution: {width: "${spec.video.width}", height: "${spec.video.height}"}
+  sequence.frames: {naming_severity: warn}
+  sequence.headers: {}
+  decode.errors: {max_lines: 20}
+  image.nonfinite: {}                 # NaN/Inf pixels (analysis tier)
+
+  # Slate (frame 0 = file frame of the 1-frame slate segment); tesseract required.
+  slate.present: {slate: "${spec.slate}"}
+  slate.consistency: {slate: "${spec.slate}"}       # SKIPPED with a 1-frame slate
+  slate.content:
+    slate: "${spec.slate}"
+    job: "${spec.job}"
+    severity: fail
+    date: {mode: window, window_days: 30, severity: warn}
+
+  # Against the editorial offline (D36). Needs inputs.offline. A single-shot render has no
+  # neighbour shots: only the whole-job note and the measured frame offset are reported.
+  offline.colour: {severity: warn}
+
+  # Comp edges (D37) and the matte frame offset (D38); mattes from inputs.mattes.
+  inputs.matte_offset: {severity: warn}
+  comp.dark_fringe: {severity: warn}
+  comp.bright_fringe: {severity: warn}
+  comp.spill: {severity: warn}
+  comp.matte_chatter: {severity: warn}
+  comp.matte_holes: {severity: warn}
+  comp.edge_sharpness: {severity: warn}
+  comp.grain_mismatch: {severity: warn}

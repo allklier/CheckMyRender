@@ -133,15 +133,18 @@ def offset_verdict(measured: list[dict], configured: int | None) -> dict | None:
     """{configured, measured (one value or None), per_shot, agrees}: the offline's offset as the
     pictures show it. One value when every mapped shot shows the same offset (a single shot, or
     an offline that runs in sync with the render); per-shot values otherwise (a stringout with
-    handles: an offset is then not one number)."""
-    if not measured:
-        return None
-    vals = sorted({x["offset"] for x in measured})
+    handles: an offset is then not one number). Only CONFIDENT mappings (akcommon: found by
+    picture with a clear offset, in order, at speed 1) count; the others stay in per_shot."""
+    sure = [x for x in measured if x["confident"]]   # an unconfident mapping is not evidence
+    if not sure:
+        return None if not measured else {"configured": configured, "measured": None,
+                                           "per_shot": measured}
+    vals = sorted({x["offset"] for x in sure})
     one = vals[0] if len(vals) == 1 else None
     out = {"configured": configured, "measured": one, "per_shot": measured}
     if configured is not None:
-        out["agrees"] = [x["shot"] for x in measured if x["offset"] == configured]
-        out["disagrees"] = [x["shot"] for x in measured if x["offset"] != configured]
+        out["agrees"] = [x["shot"] for x in sure if x["offset"] == configured]
+        out["disagrees"] = [x["shot"] for x in sure if x["offset"] != configured]
     return out
 
 

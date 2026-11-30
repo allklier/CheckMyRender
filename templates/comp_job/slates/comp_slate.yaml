@@ -1,0 +1,30 @@
+# =====================================================================================
+# SLATE TEMPLATE - comp slate, right-aligned labels / left-aligned values (D27 addendum)
+# =====================================================================================
+# Labels in this order: PROJECT, SHOT NAME, VERSION, FILE NAME, FRAME RANGE, HANDLES, DATE,
+# DESCRIPTION. A picture thumbnail (upper right), a bright graphic (lower part) and a footer
+# (company, email, web) are ignored: `ignore_regions` are blanked before OCR. Large bright
+# areas MUST be listed: they move tesseract's threshold and dim labels are then not read.
+# Coordinates are fractions of the frame (0,0 = top left). EDIT them to your slate.
+# Tokens: {job.x} (job.yaml job:), {file.shot}/{file.version} (spec filename_regex groups;
+# the version folder's number first, spec folder_regex), {media.program_frames} (picture
+# frames without the slate).
+# =====================================================================================
+template_version: 1
+name: comp_aligned
+layout: aligned
+date_formats: [YYYY_MM_DD]
+ignore_regions:
+  - {x0: 0.70, y0: 0.03, x1: 0.98, y1: 0.40}     # picture thumbnail
+  - {x0: 0.00, y0: 0.72, x1: 1.00, y1: 0.90}     # bright graphic band
+  - {x0: 0.00, y0: 0.89, x1: 1.00, y1: 1.00}     # footer: company, email, web address
+fields:
+  PROJECT: {type: title, expect: "{job.project}"}
+  SHOT NAME: {aliases: [SHOT NAME, SHOT], type: title, expect: "{file.shot}"}
+  VERSION: {type: integer, expect: "{file.version}"}
+  # shot + _v + 3-digit version + an artist suffix (2-3 letters)
+  FILE NAME: {aliases: [FILE NAME, FILENAME], expect_regex: "{file.shot}_v{file.version}_[a-z]{2,3}"}
+  FRAME RANGE: {type: integer, expect: "{media.program_frames}"}
+  HANDLES: {type: integer, expect: "{job.handles}"}
+  DATE: {type: date}                 # render date window: profile slate.content `date`
+  DESCRIPTION: {optional: true}      # free text, not checked
