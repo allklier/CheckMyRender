@@ -178,12 +178,14 @@ def job_settings(path: Path) -> dict:
 def job_inputs(inp: dict | None, base: Path) -> dict | None:
     """job.yaml `inputs:` (D38) with paths resolved from the job file's folder (`~` allowed).
     Every named file/folder must exist and a matte pattern must name an EXR sequence
-    (ConfigError, exit 3). Returns {edit, offline {file, edit, colour}, mattes [{folder,
-    pattern, channel}]} or None when the job file has no `inputs:` block."""
+    (ConfigError, exit 3). The offline may be an image sequence (D38 addendum: a pattern
+    `name####.jpg` / `name.%04d.jpg`, one frame, or a folder; JPEG/PNG/TIFF/EXR), which must
+    hold frames. Returns {edit, offline {file, edit, colour, offset, sequence}, mattes
+    [{folder, pattern, channel, offset}]} or None when the job file has no `inputs:` block."""
     if inp is None:
         return None
-    from .inputs import DEFAULT_MATTE_CHANNEL, DEFAULT_OFFLINE_COLOUR
-    from .sequence import SequenceError, parse_arg
+    from .inputs import DEFAULT_MATTE_CHANNEL, DEFAULT_OFFLINE_COLOUR, is_image_sequence
+    from .sequence import IMAGE_EXTS, SequenceError, open_sequence, parse_arg
 
     def path(v, what, folder=False):
         p = (base / Path(v).expanduser()).resolve()
@@ -194,9 +196,22 @@ def job_inputs(inp: dict | None, base: Path) -> dict | None:
            "mattes": []}
     off = inp.get("offline")
     if off:
-        out["offline"] = {"file": path(off["file"], "offline.file"),
+        f = str((base / Path(off["file"]).expanduser()).resolve())
+        seq = is_image_sequence(f)
+        if seq:
+            try:
+                s = open_sequence(f, read_headers=False, exts=IMAGE_EXTS)
+            except SequenceError as e:
+                raise ConfigError(f"job inputs: offline.file: {e}") from None
+            if s.suffix.lower() not in IMAGE_EXTS:
+                raise ConfigError(f"job inputs: offline.file {off['file']!r}: an image sequence "
+                                  f"must be one of {', '.join(IMAGE_EXTS)}")
+        else:
+            f = path(off["file"], "offline.file")
+        out["offline"] = {"file": f,
                           "edit": path(off["edit"], "offline.edit") if off.get("edit") else None,
-                          "colour": off.get("colour") or DEFAULT_OFFLINE_COLOUR}
+                          "colour": off.get("colour") or DEFAULT_OFFLINE_COLOUR,
+                          "offset": int(off.get("offset") or 0), "sequence": seq}
     for i, m in enumerate(inp.get("mattes") or []):
         folder = path(m["folder"], f"mattes[{i}].folder", folder=True)
         try:
@@ -207,7 +222,8 @@ def job_inputs(inp: dict | None, base: Path) -> dict | None:
             raise ConfigError(f"job inputs: mattes[{i}].pattern {m['pattern']!r}: an EXR "
                               "sequence name like name.####.exr")
         out["mattes"].append({"folder": folder, "pattern": m["pattern"],
-                              "channel": m.get("channel") or DEFAULT_MATTE_CHANNEL})
+                              "channel": m.get("channel") or DEFAULT_MATTE_CHANNEL,
+                              "offset": int(m.get("offset") or 0)})
     return out
 
 

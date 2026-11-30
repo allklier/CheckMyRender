@@ -4,11 +4,19 @@
     inputs:
       edit: edit/cut_v3.edl                 # CMX3600 EDL, FCP7 XML (xmeml) or FCPXML
       offline:
-        file: offline/offline_v3.mov        # the editorial offline (movie file)
+        file: offline/offline_v3.mov        # the editorial offline: a movie file, or an image
+                                            # sequence (offline/sh010_ref####.jpg, .%04d., one
+                                            # frame or a folder; JPEG/PNG/TIFF/EXR)
         edit: offline/offline_v3.xml        # its edit (optional)
         colour: rec709                      # default: display-referred Rec.709 / BT.1886 (D36)
+        offset: 8                           # render frame = offline frame + offset (default 0)
       mattes:                               # EXR sequences, paired with the final by frame number
-        - {folder: ../precomp/mattes, pattern: "sh010_matte.####.exr", channel: A}
+        - {folder: ../precomp/mattes, pattern: "sh010_matte.####.exr", channel: A, offset: 1}
+
+Frame offsets (D38 addendum): `offset` = render frame - input frame, by frame NUMBER (a
+sequence's number, a movie's file frame index); integer, may be negative. Handles: an offline
+cut without the render's 8-frame head handle -> offset 8; a slate inserted in the render after
+the comp -> the comp's mattes need offset 1.
 
 Paths resolve like the job's other paths (absolute, `~`, else relative to the job file) and
 must exist (config error otherwise, exit 3); every key is optional, unknown keys are config
@@ -16,12 +24,22 @@ errors (config.JOB_SCHEMA). Parsing of edits needs akcommon (analysis tier), loa
 """
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
 from fractions import Fraction
 from pathlib import Path
 
 DEFAULT_OFFLINE_COLOUR = "rec709"   # display-referred Rec.709 primaries / BT.1886 (D36 default)
 DEFAULT_MATTE_CHANNEL = "A"
+
+
+def is_image_sequence(arg: str) -> bool:
+    """An offline argument that names an image sequence (D38 addendum): a folder, a `#` or
+    printf (`%04d`) pattern, or one frame with an image extension (sequence.IMAGE_EXTS)."""
+    from .sequence import IMAGE_EXTS
+    p = Path(arg).expanduser()
+    return (p.is_dir() or "#" in p.name or bool(re.search(r"%0?\d*d", p.name))
+            or p.suffix.lower() in IMAGE_EXTS)
 
 
 class InputError(ValueError):
@@ -33,6 +51,7 @@ class MatteInput:
     folder: str
     pattern: str
     channel: str = DEFAULT_MATTE_CHANNEL
+    offset: int = 0                         # render frame = matte frame + offset
 
     @property
     def path(self) -> Path:
@@ -48,20 +67,20 @@ class MatteInput:
         from .analysis import ExrFrames
         return ExrFrames(self.sequence())
 
-    @staticmethod
-    def pair(media, final_index: int, matte_seq) -> int | None:
-        """Matte FILE frame index for the final's file frame index, by frame number: an EXR
-        final pairs number with number (final.first + i == matte number); a movie final pairs
-        file frame i with the matte's (first + i). None = the matte has no such frame."""
+    def pair(self, media, final_index: int, matte_seq) -> int | None:
+        """Matte FILE frame index for the final's file frame index, by frame number minus the
+        offset: an EXR final pairs render number R with matte number R - offset; a movie final
+        pairs file frame i with the matte's (first + i - offset). None = no such matte frame."""
         n = (media.sequence.first + final_index) if media.kind == "sequence" \
             else matte_seq.first + final_index
+        n -= self.offset
         return n - matte_seq.first if n in matte_seq.names else None
 
 
 @dataclass
 class JobInputs:
     edit: str | None = None
-    offline: dict | None = None            # {file, edit (or None), colour}
+    offline: dict | None = None            # {file, edit (or None), colour, offset, sequence}
     mattes: list[MatteInput] = field(default_factory=list)
 
     @classmethod
@@ -71,7 +90,8 @@ class JobInputs:
             return None
         return cls(edit=d.get("edit"), offline=d.get("offline"),
                    mattes=[MatteInput(m["folder"], m["pattern"], m.get("channel") or
-                                      DEFAULT_MATTE_CHANNEL) for m in d.get("mattes") or []])
+                                      DEFAULT_MATTE_CHANNEL, int(m.get("offset") or 0))
+                           for m in d.get("mattes") or []])
 
     def has(self, name: str) -> bool:
         return bool({"edit": self.edit, "offline": self.offline, "mattes": self.mattes}.get(name))
@@ -79,8 +99,8 @@ class JobInputs:
     def given(self) -> dict:
         """For the report (1.6 `inputs.given`)."""
         return {"edit": self.edit, "offline": self.offline,
-                "mattes": [{"folder": m.folder, "pattern": m.pattern, "channel": m.channel}
-                           for m in self.mattes]}
+                "mattes": [{"folder": m.folder, "pattern": m.pattern, "channel": m.channel,
+                            "offset": m.offset} for m in self.mattes]}
 
     def read_edit(self, which: str = "edit", fps: Fraction | None = None):
         """akcommon.editorial.editxml.Edit of the job edit (`which="edit"`) or the offline's
