@@ -149,7 +149,8 @@ def find_job(job: str | None = None, job_dir: str | None = None, no_job: bool = 
 
 def job_settings(path: Path) -> dict:
     """What a job file says about the run (D31): {path (as given), dir, id, spec, profile,
-    waivers, waivers_named, output, input ({folder, pattern, pick} or None)}. Other paths are absolute (relative ones resolve from the job file's
+    waivers, waivers_named, output, input ({folder, pattern, pick} or None), inputs (D38:
+    job_inputs() or None)}. Other paths are absolute (relative ones resolve from the job file's
     folder). `profile` stays a stock profile name unless it looks like a path (has `/` or ends
     in .yaml/.yml). `waivers` defaults to waivers.yaml next to the job file (it may not exist
     yet: no waivers); `waivers_named` says whether the job file set it."""
@@ -167,9 +168,46 @@ def job_settings(path: Path) -> dict:
     out["input"] = None if not inp else {
         "folder": str((base / Path(inp["folder"]).expanduser()).resolve()),
         "pattern": inp.get("pattern", "*"), "pick": inp.get("pick", "latest")}
+    out["inputs"] = job_inputs(data.get("inputs"), base)
     out["waivers_named"] = out["waivers"] is not None
     if out["waivers"] is None:
         out["waivers"] = str(base / JOB_WAIVERS)
+    return out
+
+
+def job_inputs(inp: dict | None, base: Path) -> dict | None:
+    """job.yaml `inputs:` (D38) with paths resolved from the job file's folder (`~` allowed).
+    Every named file/folder must exist and a matte pattern must name an EXR sequence
+    (ConfigError, exit 3). Returns {edit, offline {file, edit, colour}, mattes [{folder,
+    pattern, channel}]} or None when the job file has no `inputs:` block."""
+    if inp is None:
+        return None
+    from .inputs import DEFAULT_MATTE_CHANNEL, DEFAULT_OFFLINE_COLOUR
+    from .sequence import SequenceError, parse_arg
+
+    def path(v, what, folder=False):
+        p = (base / Path(v).expanduser()).resolve()
+        if not (p.is_dir() if folder else p.is_file()):
+            raise ConfigError(f"job inputs: {what} {p} not found")
+        return str(p)
+    out = {"edit": path(inp["edit"], "edit") if inp.get("edit") else None, "offline": None,
+           "mattes": []}
+    off = inp.get("offline")
+    if off:
+        out["offline"] = {"file": path(off["file"], "offline.file"),
+                          "edit": path(off["edit"], "offline.edit") if off.get("edit") else None,
+                          "colour": off.get("colour") or DEFAULT_OFFLINE_COLOUR}
+    for i, m in enumerate(inp.get("mattes") or []):
+        folder = path(m["folder"], f"mattes[{i}].folder", folder=True)
+        try:
+            parse_arg(Path(folder) / m["pattern"])
+        except SequenceError as e:
+            raise ConfigError(f"job inputs: mattes[{i}].pattern: {e}") from None
+        if Path(m["pattern"]).suffix.lower() != ".exr":
+            raise ConfigError(f"job inputs: mattes[{i}].pattern {m['pattern']!r}: an EXR "
+                              "sequence name like name.####.exr")
+        out["mattes"].append({"folder": folder, "pattern": m["pattern"],
+                              "channel": m.get("channel") or DEFAULT_MATTE_CHANNEL})
     return out
 
 

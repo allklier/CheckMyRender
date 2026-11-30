@@ -77,6 +77,29 @@ JOB_SCHEMA = {
                 "folder": {"type": "string", "minLength": 1},
                 "pattern": {"type": "string", "minLength": 1, "pattern": "^[^/]+$"},
                 "pick": {"enum": ["latest"]}}},
+        # D38: extra inputs for the analysis checks (all optional; paths like the others,
+        # relative to the job file, must exist). mattes = EXR sequences paired by frame number.
+        "inputs": {
+            "type": "object", "additionalProperties": False,
+            "properties": {
+                "edit": {"type": "string", "minLength": 1},
+                "offline": {
+                    "type": "object", "additionalProperties": False, "required": ["file"],
+                    "properties": {
+                        "file": {"type": "string", "minLength": 1},
+                        "edit": {"type": "string", "minLength": 1},
+                        # offline colour space name; default rec709 (display-referred Rec.709 /
+                        # BT.1886, D36); the D36 check defines which names it understands
+                        "colour": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9_.+-]*$"}}},
+                "mattes": {
+                    "type": "array", "items": {
+                        "type": "object", "additionalProperties": False,
+                        "required": ["folder", "pattern"],
+                        "properties": {
+                            "folder": {"type": "string", "minLength": 1},
+                            # sequence name in the folder: name.####.exr or name.%04d.exr
+                            "pattern": {"type": "string", "minLength": 1, "pattern": "^[^/]+$"},
+                            "channel": {"type": "string", "minLength": 1}}}}}},
         "deliverables": {
             "type": "object", "additionalProperties": False,
             "properties": {
@@ -187,7 +210,10 @@ REPORT_SCHEMA = {
         # 1.5 (additive): `input` (the file picked from job.yaml `input:`, present only then:
         #     folder, pattern, pick, picked, version, conforming, notices[]) and
         #     summary.notices (run-level notices, each WARN; they raise summary.worst)
-        "schema_version": {"const": "1.5"},
+        # 1.6 (additive): files[].sequence (image sequence summary, D5: folder, pattern, first,
+        #     last, length, existing, missing, ...) and `inputs` (job.yaml `inputs:`, D38;
+        #     present only then: given {edit, offline, mattes}, used {input: [check ids]})
+        "schema_version": {"const": "1.6"},
         "tool": {"type": "object", "required": ["name", "version", "ffmpeg"]},
         "profile": {"type": "object", "required": ["name", "sha256"]},
         "spec": {"type": "object", "required": ["path", "sha256"]},
@@ -227,6 +253,15 @@ REPORT_SCHEMA = {
                           "properties": {"severity": {"enum": SEVERITY_NAMES},
                                          "file": {"type": "string"},
                                          "message": {"type": "string"}}}}}},
+        "inputs": {"type": "object", "required": ["given", "used"], "additionalProperties": False,
+                   "properties": {
+                       "given": {"type": "object", "required": ["edit", "offline", "mattes"],
+                                 "additionalProperties": False,
+                                 "properties": {"edit": {"type": ["string", "null"]},
+                                                "offline": {"type": ["object", "null"]},
+                                                "mattes": {"type": "array"}}},
+                       "used": {"type": "object", "additionalProperties": {
+                           "type": "array", "items": {"type": "string"}}}}},
         "waivers": {"type": "object",   # present only with `cmr check --waivers FILE`
                     "required": ["file", "applied", "content_changed", "stale", "expired",
                                  "foreign"]},

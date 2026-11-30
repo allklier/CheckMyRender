@@ -160,7 +160,7 @@ def test_report_input_block_and_notice_exit_code(tmp_path):
     files = [{"path": sel["path"], "identity": {}, "timeline": None, "worst": "PASS", "findings": []}]
     rep = build_report(files, "p", [], "s", "x", "ffmpeg", "warn", input_sel=sel)
     jsonschema.validate(rep, REPORT_SCHEMA)
-    assert rep["schema_version"] == "1.5" and rep["summary"]["notices"] == 1
+    assert rep["schema_version"] == "1.6" and rep["summary"]["notices"] == 1
     assert rep["files"][0]["worst"] == "PASS"                 # the file itself is fine
     assert rep["summary"]["worst"] == "WARN" and rep["summary"]["exit_code"] == 1
     assert rep["input"]["picked"] == "Color_6K_v03.mov" and rep["input"]["folder"] == str(d)

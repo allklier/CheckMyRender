@@ -59,7 +59,8 @@ import jsonschema
 
 from . import log
 from .config import ConfigError   # raise from a check for unusable params -> "configuration error"
-from .media import MediaInfo, ProbeError, probe
+from . import sequence as seq_mod
+from .media import MediaInfo, ProbeError, ffmpeg_input, open_media
 from .model import Candidate, Finding, Severity
 from .timecode import TimecodeError, frames_to_tc, parse_fps, tc_is_drop, tc_to_frames
 
@@ -109,6 +110,11 @@ class Check:
     # mapping params substituted entry by entry: a missing ${spec.*} key in one entry is not a
     # load error, the entry becomes {config.MISSING: text} (config._substitute_check)
     lazy_params: tuple[str, ...] = ()
+    # media kinds the check applies to (D5): 'file' (movie) and/or 'sequence' (EXR). On a
+    # sequence, a file-only check is SKIPPED ("not applicable to an image sequence"); a
+    # sequence-only check is left out of a movie run (logged), so movie reports do not change.
+    media_kinds: tuple[str, ...] = ("file",)
+    requires_inputs: tuple[str, ...] = ()   # job inputs used (D38; analysis.AnalysisCheck)
 
     def taps(self, ctx: "CheckContext") -> list[Tap]:
         return []
@@ -254,6 +260,10 @@ class CheckContext:
     timeline: Timeline
     passinfo: PassInfo | None = None
     quality: str = "high"        # profile `quality` (fast|high), validated per check
+    inputs: "object | None" = None   # inputs.JobInputs (job.yaml `inputs:`, D38) or None
+    ffmpeg_bin: str = "ffmpeg"
+    ffprobe_bin: str = "ffprobe"
+    threads: int | None = None   # thread budget of the run (filter threads; run mode, D26)
 
     def finding(self, message: str, severity=None, **kw) -> Finding:
         return Finding(check_id=self.check_id,
@@ -361,7 +371,7 @@ def _merge_prints(parsed: list[list[tuple]]) -> list[tuple]:
 
 
 def run_pass(media: MediaInfo, taps: list[tuple[str, Tap, str]], ffmpeg_bin: str, tmp: Path,
-             filter_threads: int | None = None):
+             filter_threads: int | None = None, input_args: list[str] | None = None):
     kinds = {s["index"]: "video" for s in media.video} | {s["index"]: "audio" for s in media.audio}
     for _, tap, _ in taps:
         for idx in (tap.stream, *tap.inputs):
@@ -370,7 +380,7 @@ def run_pass(media: MediaInfo, taps: list[tuple[str, Tap, str]], ffmpeg_bin: str
     graph, labels, files = build_graph(taps, kinds, tmp)
     cmd = [ffmpeg_bin, "-hide_banner", "-nostdin", "-nostats", "-v", "error",
            "-filter_complex_threads", str(filter_threads or default_filter_threads()),
-           "-i", str(media.path), "-filter_complex", graph]
+           *(input_args or ["-i", str(media.path)]), "-filter_complex", graph]
     for lab in labels:
         cmd += ["-map", lab]
     cmd += ["-f", "null", "-"]
@@ -438,7 +448,14 @@ def _to_records(raw: list[tuple], fps: Fraction, audio: bool,
 
 # --- per-file run -------------------------------------------------------------------
 def file_identity(path: Path) -> dict:
-    """size + sha256 of the first and last MiB (full hash of multi-GB renders is too slow)."""
+    """size + sha256 of the first and last MiB (full hash of multi-GB renders is too slow).
+    An image sequence (D5): total size, frame count, first MiB of the first frame + last MiB
+    of the last (sequence.identity)."""
+    if seq_mod.is_sequence_arg(path):
+        try:
+            return seq_mod.identity(seq_mod.open_sequence(path, read_headers=False))
+        except seq_mod.SequenceError as e:
+            raise ProbeError(str(e)) from None
     size = path.stat().st_size
     h = hashlib.sha256()
     with path.open("rb") as f:
@@ -490,8 +507,21 @@ def validate_profile_params(profile: dict, substituted: bool) -> list[str]:
     return errs
 
 
+def _remap(records: list[MetaRecord], frame_map: list[int] | None) -> list[MetaRecord]:
+    """Pass frame k -> file frame frame_map[k] (a sequence read through frame links, D5)."""
+    if frame_map is None:
+        return records
+    for r in records:
+        if 0 <= r.frame < len(frame_map):
+            r.frame = frame_map[r.frame]
+    return records
+
+
 def run_file(path: Path, spec: dict, profile: dict, ffmpeg_bin="ffmpeg", ffprobe_bin="ffprobe",
-             filters: set[str] | None = None, filter_threads: int | None = None) -> dict:
+             filters: set[str] | None = None, filter_threads: int | None = None,
+             inputs=None) -> dict:
+    """Check one movie file or image sequence (`path` in any form cmr.sequence accepts).
+    `inputs`: inputs.JobInputs of the job (D38) or None; handed to every check as ctx.inputs."""
     load_checks()
     path = Path(path)
     t_file = time.monotonic()
@@ -502,7 +532,7 @@ def run_file(path: Path, spec: dict, profile: dict, ffmpeg_bin="ffmpeg", ffprobe
     try:
         with log.phase(LOG, "probe"):
             result["identity"] = file_identity(path)
-            media = probe(path, ffprobe_bin)
+            media = open_media(path, ffprobe_bin)
         if not media.video:
             raise ProbeError("no video stream")
         timeline = build_timeline(media, spec)
@@ -525,6 +555,15 @@ def run_file(path: Path, spec: dict, profile: dict, ffmpeg_bin="ffmpeg", ffprobe
     for prob in timeline.problems:
         LOG.warning("timeline problem: %s", prob)
     result["timeline"] = timeline.to_dict()
+    if media.sequence is not None:
+        result["sequence"] = media.sequence.summary()
+        ss = result["sequence"]
+        LOG.info("sequence: frames %d-%d (%d on the timeline, %d exist, %d missing), padding %s, "
+                 "%d duplicate number(s), %d odd name(s), %d unreadable header(s), channels %s %s, "
+                 "compression %s, fps attribute %s, timecode %s", ss["first"], ss["last"],
+                 ss["length"], ss["existing"], ss["missing"], ss["padding"], ss["duplicates"],
+                 ss["odd_names"], ss["unreadable_headers"], ss["channels"], ss["pixel_types"],
+                 ss["compression"], ss["fps"], ss["timecode"])
     if filters is None:
         filters = available_filters(ffmpeg_bin)
 
@@ -535,6 +574,14 @@ def run_file(path: Path, spec: dict, profile: dict, ffmpeg_bin="ffmpeg", ffprobe
             hint = f" (plugin import errors: {IMPORT_ERRORS})" if IMPORT_ERRORS else ""
             LOG.error("unknown check id %s%s", cid, hint)
             findings.append(Finding(cid, Severity.ERROR, f"unknown check id{hint}"))
+            continue
+        if media.kind not in check.media_kinds:
+            if media.kind == "sequence":
+                LOG.info("%s: not applicable to an image sequence: SKIPPED", cid)
+                findings.append(Finding(cid, Severity.SKIPPED, "not applicable to an image "
+                                        "sequence (reads movie container, codec or audio data)"))
+            else:
+                LOG.info("%s: applies to image sequences only; left out for a movie file", cid)
             continue
         params = {k: v for k, v in cfg.items() if k not in RESERVED_KEYS}
         quality = cfg.get("quality", "high")
@@ -555,7 +602,9 @@ def run_file(path: Path, spec: dict, profile: dict, ffmpeg_bin="ffmpeg", ffprobe
             findings.append(Finding(cid, Severity.ERROR, f"ffmpeg lacks filter(s): {', '.join(missing)}"))
             continue
         contexts.append((check, CheckContext(cid, media, spec, params, sev, timeline,
-                                             quality=quality)))
+                                             quality=quality, inputs=inputs, ffmpeg_bin=ffmpeg_bin,
+                                             ffprobe_bin=ffprobe_bin,
+                                             threads=filter_threads or default_filter_threads())))
 
     # collect taps, run the single pass if anything needs it
     all_taps, tap_owner, tap_errors, tap_skips = [], {}, {}, {}
@@ -575,14 +624,18 @@ def run_file(path: Path, spec: dict, profile: dict, ffmpeg_bin="ffmpeg", ffprobe
             tap_errors[ctx.check_id] = f"taps() failed: {type(e).__name__}: {e}"
     LOG.info("checks: %d enabled and runnable %s, %d tap(s)", len(contexts),
              [c.check_id for _, c in contexts], len(all_taps))
-    passinfo, raw_records = PassInfo(False), {}
+    passinfo, raw_records, frame_map = PassInfo(False), {}, None
     if all_taps or any("decode" in c.needs for c, _ in contexts):
         counter = ("__engine__/frames", Tap("frames", media.video[0]["index"], _COUNTER), "__engine__")
         with tempfile.TemporaryDirectory(prefix="cmr_", dir=_tap_tmp_base()) as tmp, \
                 log.phase(LOG, "main pass"):
             try:
+                input_args, frame_map = ffmpeg_input(media, timeline.fps, Path(tmp))
+                if frame_map is not None:
+                    LOG.info("sequence read through %d frame links (gaps, duplicate numbers or "
+                             "mixed padding)", len(frame_map))
                 passinfo, raw_records = run_pass(media, all_taps + [counter], ffmpeg_bin, Path(tmp),
-                                                 filter_threads)
+                                                 filter_threads, input_args)
             except (OSError, RuntimeError) as e:
                 LOG.error("single pass failed to start: %s", e, exc_info=True)
                 passinfo = PassInfo(False, None, [f"single pass failed to start: {e}"])
@@ -598,6 +651,10 @@ def run_file(path: Path, spec: dict, profile: dict, ffmpeg_bin="ffmpeg", ffprobe
         if s.get("sample_rate"):
             c.append(Fraction(1, int(s["sample_rate"])))
         tbs[s["index"]] = c
+    if media.kind == "sequence":   # image2 -framerate R: time base 1/R (ffprobe of one frame says 1/25)
+        for v in media.video:
+            tbs[v["index"]] = [1 / timeline.fps]
+    used: dict[str, list[str]] = {}
     for check, ctx in contexts:
         ctx.passinfo = passinfo
         clog = log.get("check." + ctx.check_id)
@@ -613,8 +670,9 @@ def run_file(path: Path, spec: dict, profile: dict, ffmpeg_bin="ffmpeg", ffprobe
             records = {}
             for key, (cid, tap) in tap_owner.items():
                 if cid == ctx.check_id:
-                    records[tap.name] = _to_records(raw_records.get(key, []), timeline.fps,
-                                                    tap.stream in audio_idx, tbs.get(tap.stream, []))
+                    records[tap.name] = _remap(
+                        _to_records(raw_records.get(key, []), timeline.fps,
+                                    tap.stream in audio_idx, tbs.get(tap.stream, [])), frame_map)
             if records and not passinfo.ran:
                 raise RuntimeError("; ".join(passinfo.stderr) or "single pass did not run")
             t1 = time.monotonic()
@@ -641,6 +699,10 @@ def run_file(path: Path, spec: dict, profile: dict, ffmpeg_bin="ffmpeg", ffprobe
         for f in out:
             f.quality = ctx.quality
         findings.extend(out)
+        if check.requires_inputs and not all(f.severity in (Severity.SKIPPED, Severity.ERROR)
+                                             for f in out):
+            for name in check.requires_inputs:
+                used.setdefault(name, []).append(ctx.check_id)
         t3 = time.monotonic()
         clog.info("done in %.3f s (records %.3f, detect %.3f, evaluate %.3f): %d candidate(s), "
                   "findings %s", t3 - t0, t1 - t0, t2 - t1, t3 - t2, len(cands or []),
@@ -660,6 +722,7 @@ def run_file(path: Path, spec: dict, profile: dict, ffmpeg_bin="ffmpeg", ffprobe
             f.timecode_end = timeline.tc(f.frame_end)
     findings.sort(key=lambda f: (f.check_id, -1 if f.frame_start is None else f.frame_start,
                                  f.stream if f.stream is not None else -1))
+    result["inputs_used"] = used
     result["worst"] = max((f.severity for f in findings), default=Severity.PASS).name
     LOG.info("file done in %.3f s: worst %s, %d finding(s) %s; %s", time.monotonic() - t_file,
              result["worst"], len(findings), dict(Counter(f.severity.name for f in findings)),
