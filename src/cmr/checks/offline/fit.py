@@ -103,13 +103,17 @@ def lower_median(v) -> float:
 def neighbour_scores(transform: cs.Transform, shots: list[ShotFit], window: int = 2) -> list[dict]:
     """Per shot (in cut order) against its neighbours (up to `window` each side):
     `colour` = lower median of the colour DE, `stops` = the signed exposure difference whose
-    magnitude is the lower median, `neighbours` = their indices, `per` = [(DE, stops)...]."""
+    magnitude is the lower median, `ref` = the neighbour whose colour DE is that lower median
+    (the reference for describe/explain: a consensus of neighbours would be contaminated when
+    some of them are bad themselves), `neighbours` = their indices, `per` = [(DE, stops)...]."""
     out = []
     for i, s in enumerate(shots):
         nb = [j for j in range(max(0, i - window), min(len(shots), i + window + 1)) if j != i]
         per = [deviation(transform, s, shots[j].M) for j in nb]
         st = sorted((p[1] for p in per), key=abs)
-        out.append({"colour": lower_median([p[0] for p in per]),
+        cl = [p[0] for p in per]
+        lm = lower_median(cl)
+        out.append({"colour": lm, "ref": nb[cl.index(lm)] if per else None,
                     "stops": st[(len(st) - 1) // 2] if st else math.nan,
                     "neighbours": nb, "per": [(round(a, 3), round(b, 3)) for a, b in per]})
     return out
@@ -258,12 +262,17 @@ def explain(transform: cs.Transform, work: str, f, M_shot, M_ref, cands=None) ->
     return out
 
 
+EXPLAINS = 0.35     # a named confusion leaves at most this share of the deviation unexplained
+
+
 def name_confusion(ex: dict, ratio: float = 0.5, max_error: float = 2.0) -> dict | None:
     """The named confusion, or None: the best confusion must leave at most `ratio` of the
-    error the balance (exposure/white balance) model leaves, and at most `max_error` DE.
-    A runner-up within 25 % of the best error is listed as `or`."""
+    error the balance (exposure/white balance) model leaves, at most EXPLAINS of the
+    deviation itself (a small deviation is matched by something by chance), and at most
+    `max_error` DE. A runner-up within 25 % of the best error is listed as `or`."""
     best = ex.get("best")
-    if not best or best["error"] > max_error or best["error"] > ratio * ex["balance"]:
+    if not best or best["error"] > max_error or best["error"] > ratio * ex["balance"] \
+            or best["error"] > EXPLAINS * ex["none"]:
         return None
     out = dict(best)
     if len(ex["ranked"]) > 1 and ex["ranked"][1][1] <= 1.25 * best["error"] + 0.05:

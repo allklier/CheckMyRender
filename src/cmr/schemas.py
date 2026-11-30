@@ -27,7 +27,10 @@ SPEC_SCHEMA = {
             "height": _opt_int,
             "fps": {"type": ["string", "integer"]},   # rational string, never a float
             "scan": {"enum": ["progressive", "interlaced"]},
-            "color": {"type": "object"}}},
+            "color": {"type": "object"},
+            # D36: the final's colour space for offline.colour (name from the check's
+            # vocabulary, e.g. acescg, rec709, slog3.sgamut3cine); absent = check default
+            "working_space": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9_.+-]*$"}}},
         "timing": {"type": "object", "properties": {
             "timecode_mode": {"enum": ["non-drop", "drop"]},
             "file_start_timecode": {"type": ["string", "null"]},
