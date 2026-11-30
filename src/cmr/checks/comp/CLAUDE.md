@@ -1,0 +1,258 @@
+# comp.* - comp edge defect detectors (D37)
+
+Decisions: ../../../../CLAUDE.md (D3, D9 + refinement, D17 spatial waivers, D34, D35, D37-D39).
+Check interface and analysis tier: ../../CLAUDE.md ("Check interface", "Analysis tier", "Job
+`inputs:`", Waivers "Spatial waivers"). Surrogates and validation: ../../../../tests/comp/.
+
+Package: `core.py` (numpy + OpenCV array code, no cmr imports: the validator runs the same
+functions), `base.py` (`CompCheck`: params, transfer, optional mattes/cuts, frame loop, tracks,
+budget, red matte, findings), one module per detector. numpy/OpenCV are imported only when a
+check runs (system python without them: the checks register and are SKIPPED with the install
+hint). Not in any stock profile: a job profile enables them (D3), e.g.
+
+    extends: release
+    checks:
+      comp.dark_fringe: {}                       # WARN "check", threshold 25, budget 10
+      comp.bright_fringe: {threshold: 30}
+      comp.spill: {hues: [green], matte_out: /path/not/read/by/claude/redmatte}
+
+## Common contract (every comp.* check)
+- **Severity** `default_severity = "warn"` (new `Check` class attribute, engine uses it when the
+  profile entry has no `severity`): hits are "check", never FAIL unless a profile says so.
+- **Params** (`base.comp_params`, strict): `threshold` (score; default per check), `budget`
+  (tracks per shot, default 10; shots from the job edit's cuts, else the file is one shot),
+  `transfer` (`auto` | linear | bt1886 | srgb | slog3; auto = EXR linear, movie by the
+  stream's transfer tag, untagged/bt709 = bt1886, i.e. 2.4 gamma), `use_mattes`, `use_cuts`
+  (default true), `matte_out` (folder for the red matte; default none). Quality `fast` = every
+  5th frame (analysis.FAST_FRAME_STEP), `high` = every frame.
+- **Optional inputs**: mattes and edit are NOT `requires_inputs` (that would SKIP the check
+  without them). `CompCheck.mattes()/cuts()` use them when given and record that in the new
+  `CheckContext.used_inputs` list; the engine reports `requires_inputs + used_inputs` in
+  report 1.6 `inputs.used`. Mattes given but OpenImageIO missing, or an edit whose rate
+  differs (InputError): logged, run without (never SKIP/ERROR). A matte of another raster is
+  resized (INTER_AREA) to the final. Several mattes: band distance = nearest band of any matte,
+  model regions per matte.
+- **Regions -> tracks -> findings**: per frame `frame_regions()` -> `core.Region` (bbox,
+  pixels, raw score, features, factors, score = raw x product of factors). Components larger
+  than 256 px are cut into 256 px tiles (`core.MAX_BOX`) so every box stays local. Tracks
+  (`core.link_tracks`): a region joins the track whose last region (<= step frames earlier,
+  same shot) has a box within `link_pad` 24 px; a track whose union box would exceed 3x its
+  largest single box is closed (a defect moving far = several findings, spatial-waiver
+  contract); never across a cut. Track score = median of its regions' scores. `core.select`:
+  score >= threshold, best first, `budget` per shot; the rest = one INFO finding
+  `over_budget` ("N more region(s) above the threshold beyond the budget").
+- **Finding** (`base.evaluate`): message `check: possible <what> at x X, y Y (WxH px), score S
+  (rank R, N frame(s))`; frame range = the track's first..last sampled frame; evidence[0] =
+  `{kind, bbox [x,y,w,h] native px (union over the track), raster [W,H], score, rank,
+  frames_hit, best_frame, source (picture | matte_model), features {raw measurements of the
+  best region}, factors {every factor}, raw_score, transfer, mattes, cuts, threshold, budget,
+  quality, tracks_total, over_budget}`. `kind` is the waiver locator (spill: `spill_<hue>`).
+- **Red matte** (`matte_out`): `core.write_red_matte`: half-float RGBA EXR, R = A = 1 on the
+  kept tracks' region pixels, 0 elsewhere (no picture content), one file per frame that has a
+  flagged region, named `<check_id with _>.<render frame number>.exr` (EXR final: its own
+  numbers; movie: file frame index). The assistant never reads it (D34).
+- **Measuring domain**: linear light (EXR as stored; movies linearised by `transfer`), then
+  log2 luminance (`core.stops`, floor 2^-9 linear). A dip/bump "below/above both sides" is
+  invariant to any monotone transfer, so detection does not depend on the transfer; depths in
+  stops and the premultiply depth limit assume linear light (a wrong `transfer` mis-scales
+  them). Primaries are ignored (Rec.709 luma weights).
+
+## comp.dark_fringe / comp.bright_fringe (`fringe.py`; built 2026-11-30)
+Physics: a doubled premultiply gives C = a^2 F + (1 - a) B instead of a F + (1 - a) B, a
+deficit a (1 - a) F. It dips BELOW BOTH SIDES only when the element is about as bright as the
+background or brighter: the dip under the lower side is at most 1 / (4 q) relative for a side
+ratio q >= 1 (`core.premult_depth_limit`; q = 1: 25 % = 0.415 stop; q = 4: 0.093 stop); an
+element DARKER than the background gives no dip at all, only a darker, harder-looking
+transition. A missing premultiply (straight colour comped as premultiplied) gives C = F + (1 -
+a) B on the matte's support: a bump up to log2(1 + 1 / q) above the higher side (q = 1: 1 stop).
+**Final-only method** (`core.fringe_regions`): black (dark) or white (bright) top-hat of log2
+luminance, ellipse `kernel` 7 px (fringes narrower than 7 px); averaged by a Gaussian of
+`line_sigma` 1.2 px (a line keeps its depth, grain averages out); z against the frame's own
+distribution per luminance level (8 quantile bins, median and 1.4826 MAD: `core.null_z`; the
+frame is the null, so grain and texture set the scale); hysteresis z >= 4 seeds, >= 2 joined
+(grain otherwise splits a fringe into fragments), smoothed depth >= 0.04 stop; components
+(8-connected after a 5 px closing), >= 40 px. Region raw score = median z (capped at 10) x
+sqrt(px / 40). Factors: `clutter` (candidate density in a 31 px window over the region; an
+isolated 3 px line ~0.12, texture higher: 1 / (1 + ((d - 0.12) / 0.12)^2)), `overshoot`
+(median of the opposite top-hat within 2 px over the line core's depth: sharpening puts an
+overshoot next to its undershoot; ratio <= 0.25 -> 1, >= 0.75 -> 0.05), `depth` (median
+excess of the measured depth over the premultiply limit for the region's side ratio, + 0.06
+stop slack: exp(-(excess / 0.1)^2); a natural deep line is not this defect).
+**With a matte** (D9 refinement: context raises the score before the threshold):
+`matte` factor on picture regions = x2 within 3 px of the partial-alpha band (0.02 < a <
+0.98), falling linearly to x0.25 at >= 16 px (`core.matte_factor`); plus the premultiply
+**model** (`core.premult_k`): F and B = the final's luminance just inside (a > 0.98) and just
+outside (a < 0.02) by normalised Gaussian blur (sigma 4 px); on the band (0.1 < a < 0.9)
+k = (C - a F - (1 - a) B) / (a (1 - a) F): correct over ~0, doubled premultiply -1, missing
+premultiply 1 / a >= 1. 32 px blocks with median k <= -0.35 (dark) / >= +0.35 (bright) form
+regions (`core.band_stat_regions`), raw = min(t, 10) x sqrt(px / 40) with t = |median k| over
+its robust standard error (MAD, n_eff = px / 4), x2 matte gain; a model region absorbs picture
+regions touching it (`core.merge_sources`, both scores kept). The model sees the defect
+whatever the side ratio (also dark elements and elements darker than the background).
+Defaults: threshold 25, budget 10 per shot.
+**Validation** (2026-11-30, `tests/comp/validate.py --check comp.dark_fringe|comp.bright_fringe`,
+8 surrogate shots x 6 frames at 1920x1080, cleared stock: farm (S-Log3 4K mov), city (BT.709
+4K mov), woman (log 4K DNxHR, treated as S-Log3), plate_7 (EXR linear); 1920x1080 crops at
+native resolution; element = a crop of another plate under a moving soft blob matte (soft
+sigma 0.5-1.4 px, 2-6 px/frame, motion blur 5 sub-frames), element gains 0.25-2; variants
+clean, sharpened clean (unsharp 0.8 / sigma 1 in a 2.4-gamma encoding) and planted; truth =
+0.05 < a < 0.95 (dark) / 0.01 < a < 0.95 (bright), hit = >= 30 % of a track's pixels within 2
+px of the truth). At threshold 25 / budget 10:
+
+| | detection (shots) | precision | FP tracks / clean frame | margin best truth - best clean (8 shots) |
+|---|---|---|---|---|
+| dark, final only | 2/8 | 0.55 | 0.083 | -26 .. +28 (3 of 8 positive) |
+| dark, with matte | 8/8 | 0.92 | 0.073 | +56 .. +110 |
+| bright, final only | 6/8 | 0.90 | 0.073 | -29 .. +39 (6 of 8 positive) |
+| bright, with matte | 8/8 | 0.92 | 0.0 | +78 .. +109 |
+
+Pixel AUC of the final-only dip map vs the truth band: dark 0.44-0.88 (median 0.72), bright
+0.56-1.0 (median 0.93). Sweep (dark final-only, threshold 10/20/30/40): detection 5/3/2/0 of
+8, FP per clean frame 0.56/0.15/0.02/0. **Where it fails (final only)**: element darker than
+the background (city/farm: no dip exists, physics; city/woman gain 0.25: dark element over a
+busy bright city), busy plates whose natural thin dark lines (window frames, foliage gaps,
+fences) are as deep as a fringe at q ~ 1 (they pass the depth limit) and outrank it; partial
+fringes (the dip exists only where the side ratio allows, so a contour breaks into pieces).
+Sharpened clean controls: no dark/bright hits at the default threshold except where natural
+lines already were. The model also VETOES the x2 near-band boost of a picture region whose own band pixels read
+clean (median sign x k < 0.175: factor 0.5, `core.MODEL_VETO`, feature `k_on_region`): a curved
+high-contrast clean edge gives a small top-hat that the boost would otherwise lift over the
+threshold (found on the synthetic gate; surrogate numbers unchanged by it). With a matte the
+model removes all three failure classes; its residual
+false positives come from a dark element (k divides by F) and busy backgrounds (F/B estimates).
+Synthetic invariant gates (smoke): a clean premultiplied over gives no region >= 30 (with and
+without matte, dark and bright), a doubled premultiply is found on the band with no region
+off it, a missing premultiply is found as bright, a sharpened clean comp is not a dark fringe,
+k medians clean ~0 / doubled ~-1 / missing >= 1.
+**Runtime** (dev machine, 12 threads, cpu-mode fast): 1080p 0.16 s/frame final-only, 0.18 s
+with matte; UHD 0.44 s final-only, 0.69 s with matte (2x2 tile of a 1080p comp); 4K ProRes 422
+HQ decode to float RGB 0.07 s/frame (akcommon, CPU). No GPU needed.
+**Known limits**: no motion cue (a fringe moves with the element, a natural line with the
+plate): not built, tracked elements would defeat it anyway; dip depth assumes linear light;
+one luminance channel (a premultiply error scales all channels alike); the bbox of a
+whole-contour model region is the element's outline tile (<= 256 px); a 1 px fringe at a hard
+(aliased) edge is narrower than the line averaging and loses depth.
+
+## comp.spill (`spill.py`; built 2026-11-30)
+Method (`core.spill_regions`): chroma excess maps in stops from linear RGB, green
+`log2 G - (log2 R + log2 B) / 2` (+ green, - magenta) and blue `log2 B - (log2 R + log2 G) / 2`;
+per hue a white (green, blue) or black (magenta) top-hat, ellipse 9 px, line-averaged
+(Gaussian 1.2 px), z against the frame per luminance level, hysteresis 4 / 2, smoothed
+excess >= 0.03 stop, regions >= 60 px. Raw = median z (cap 10) x sqrt(min(px, 2048) / 60).
+Factors: `clutter` (ref 0.15), `edge` (share of the region within 3 px of a luminance edge
+>= 0.08 stop/px; spill lives on edges: (share / 0.6)^2 capped 1), `pair` (complementary
+ridge within 3 px over this one: chromatic aberration and sharpening of a coloured edge put
+green/magenta or blue/yellow side by side; spill is one-sided; ratio <= 0.25 -> 1, >= 0.75 ->
+0.05). With mattes: distance factor and the model (`core.spill_residual`: band chroma minus
+the chroma of a F + (1 - a) B per channel; 32 px blocks with |median| >= 0.08 stop, per hue).
+Params: `hues` (default green, blue, magenta), `z`. Default threshold 25. Evidence kind
+`spill_<hue>` (waiver locator per hue).
+Planted (surrogate): on the band 4 a (1 - a) blurred 1.5 px, x1.6 clipped: G x (1 + 0.3 w),
+R and B x (1 - 0.1 w) (about 0.5 stop green excess at the peak); truth w > 0.15.
+Validation at 25 / 10 (8 shots x 6 frames): final only 6/8 shots, precision 0.80, 0.125 false
+tracks per clean frame, margins -11 .. +31 (5 of 8 positive), region pixel AUC 0.87-1.0; with
+matte 8/8, precision 0.985, 0.01 false per clean frame, margins +60 .. +85. Fails (final only):
+an element whose own interior is greener than the spill band (the band is then no ridge;
+farm/woman), and a busy city plate whose window edges carry coloured ridges as strong as the
+spill (city/farm, woman/city). Runtime 1080p 0.47 s/frame final only, 0.67 s with matte.
+
+## comp.matte_chatter / comp.matte_holes (`temporal.py`; built 2026-11-30)
+Common: each frame against its two neighbours, warped onto it with OpenCV DIS flow (preset
+medium, on an 8-bit copy of log luminance box-reduced to 960 px wide, flow upsampled). The flow
+is computed prev -> next and halved both ways (`core.mid_flows`): the frame under test is not
+used, so its defect cannot bend the flow (computing flow from the middle frame let DIS
+"explain" a hole away). **Novelty** = |L - nearer warped neighbour| (`core.novelty`): an
+occlusion at a moving edge is seen in one neighbour, a transient in neither. `CompCheck.
+run_frames` feeds triples of consecutive frames of one shot (never across a cut or a gap);
+fast quality analyses every 5th middle frame but decodes all frames; first/last frame of a
+shot have no verdict.
+**Chatter** (`core.chatter_regions`): on edges (gradient >= 0.1 stop/px) z = novelty / grain
+sigma (`noise_sigma`), averaged along the edge (Gaussian 2 px over edge pixels); hysteresis 5 /
+2.5; regions >= 80 px; feature `disp_px` = novelty / gradient along the edge (edge
+displacement). With mattes the model is the matte's own displacement on its band: alpha
+novelty / alpha gradient with the MATTE's prev -> next flow (the final's flow mixes element and
+background motion exactly on the edge measured), 32 px blocks with median >= 0.35 px. Default
+threshold 25.
+**Holes** (`core.holes_regions`): z = novelty (Gaussian 1.2 px) / grain sigma, hysteresis 5 /
+2.5, regions >= 60 px; factors `edge` (edge share > 0.3 lowers, flow errors live on edges),
+`compact` (fill of the box / 0.3), clutter in a 61 px window (ref 0.5: a hole is a filled
+blob). With mattes: the matte dropping below BOTH warped neighbours by >= 0.15 where the
+neighbours are > 0.9 (16 px blocks). Default threshold 32.
+Planted: chatter = per-frame random low-order shape change (1.2 px) plus a whole-edge offset
+(0.8 px) of the matte while the element's picture moves smoothly; holes = on 3 frames a soft
+disc (12-30 px radius) of the matte reduced by 40-70 % inside the element.
+Chatter validation at 25 / 10 (8 shots x 8 frames): final only 8/8 shots, precision 0.88, 0.031
+false tracks per clean frame, margins +2 .. +29 (all positive), region pixel AUC 0.68-0.95; with
+matte 8/8, precision 1.0, 0.016 false per clean frame, margins +38 .. +75 (with the final's
+flow instead of the matte's own the matte model gave 0.3 false per clean frame). Weakest: the
+dark element (margin +1.7). Not separable: a real fast non-rigid edge (cloth, hair) whose
+motion is not linear over two frames reads as chatter. Runtime 1080p 0.13 s/frame, 0.18 with
+matte.
+Holes validation at 32 / 10 (8 shots x 8 frames): final only 4/8 shots, precision 0.89, 0.016
+false tracks per clean frame; with matte 5/8, precision 0.86, 0.016. Misses: dark element
+(gain 0.25) and the busy city plate (moving traffic and people are real transients: clean city
+shots carry novelty regions at 30-33); margins final only -27 .. +51, with matte -40 .. +136.
+Region pixel AUC 0.82-0.96. Runtime 1080p 0.17 s/frame, 0.19 with matte.
+
+## comp.edge_sharpness (`surface.py`; built 2026-11-30; NEEDS MATTES)
+Method (`core.sharpness_regions`): edge width sigma of an erf step = contrast (15 px window) /
+(sqrt(2 pi) x peak slope), on unsmoothed central differences, at local slope maxima with slope
+>= 0.12 stop/px and contrast >= 0.5 stop (`core.edge_width`); local reference = median of 64 px
+block medians over 5 x 5 blocks, the matte band (<= 3 px) excluded (`core.width_reference`);
+r = log2(width / reference), `hard` r <= -0.8 (seed -1.2), `soft` r >= +0.8. With mattes the
+model: the matte's own edge width on 0.3 < a < 0.7 (1 / (sqrt(2 pi) x |grad a|)) vs the picture
+reference, 32 px blocks with |median r| >= 0.8. Kinds `edge_hard` / `edge_soft`. Default
+threshold 40. `requires_inputs = ("mattes",)`: SKIPPED without the job's mattes, because the
+final-only measure found nothing: 0/16 planted shots at any threshold >= 15 (the planted
+edges were measured, e.g. hard 0.7 px vs reference 2.0 px, soft 4.5-6 px vs 2 px, but per-pixel
+widths are too noisy on grain and texture: region scores 8-12 vs plate-edge noise up to 17).
+Validation with matte at 40 (8 shots x 8 frames; planted hard = soft sigma 0 and no motion
+blur, soft = sigma 6 px): soft 5/8, precision 1.0, 0.016 false per clean frame; hard 0/8 (3/8
+at threshold 30, with 0.055 false per clean frame). Why hard fails: the surrogate's CLEAN
+mattes (sigma 0.5-1.4 px) are already harder than the 4K plates' edges seen at native
+resolution (reference ~2 px), so hard vs clean differs by less than the measure's spread; the
+clean comps themselves read as `edge_hard` up to 35. Misses (soft): shots with too few plate
+edges for a reference (woman/plate7: no reference blocks), farm (soft foliage).
+
+## comp.grain_mismatch (`surface.py`; built 2026-11-30)
+Method (`core.grain_regions`): grain energy = log2 RMS of L - Gaussian(L, 1 px) over a 6 px
+Gaussian window; expectation = the frame's median energy per luminance level (16 quantile bins
+of the 6 px-smoothed level); r = energy - expectation; regions with r <= -0.8 (seed -1.2),
+>= 1500 px, the top 0.25 stop of the frame's range (clipped) and the floor excluded. Raw =
+median(|r| / 0.2, cap 10) x sqrt(min(px, 20000) / 1500), which SATURATES at 36.5 for any region
+of >= 20000 px with |r| >= 2 stops (ranking among strong regions is then by tie). Only "less
+grain than the plate" is detected (more grain = texture, not separable). With mattes: x2 for a
+region inside an element (median band distance <= 40 px or median alpha > 0.5), x0.25
+elsewhere; no inside/outside model (two plates' native grain differs legitimately: the model
+gave 0.6 false regions per clean frame). Kind `grain_less`. Default threshold 34.
+Planted: the element blurred (Gaussian 1.6 px: a grainless CG-like element); truth = a > 0.5.
+Validation at 34 / 10 (8 shots x 8 frames): final only 7/8 shots, precision 0.87, 0.125 false
+tracks per clean frame; with matte 8/8, precision 1.0, 0.156 false per clean frame (regions
+inside CLEAN elements whose source plate has less grain than the background plate: a real
+mismatch in the surrogate, not separable from the planted one). Final-only false positives:
+large smooth low-noise areas of the BT.709 city plate (sky, facades: the delivery encode is
+nearly grainless there). Region pixel AUC 0.57-0.96. Margins are 0 where both saturate.
+Known limits: score saturation (raise `size_cap_px` / `z_cap` before tuning further); a
+plate that is itself clean (denoised, CG) gives no expectation; defocus does not lower grain.
+
+## Runtime (all detectors, dev machine, 12 threads, cpu-mode fast; UHD = 2 x 2 tile of a 1080p comp)
+| check | UHD s/frame final only | with matte |
+|---|---|---|
+| dark/bright_fringe | 0.69 | 1.02 |
+| spill (3 hues) | 4.8 | 4.1 |
+| matte_chatter | 0.70 | 1.10 |
+| matte_holes | 0.60 | 0.72 |
+| edge_sharpness | (SKIPPED) | 0.67 |
+| grain_mismatch | 0.32 | 0.33 |
+Plus decode: 4K ProRes 422 HQ to float RGB 0.07 s/frame (CPU); temporal checks decode every
+frame also in fast mode. Measured while another agent ran heavy jobs (numbers are upper-ish).
+Spill is the slow one (three top-hats with a 9 px ellipse + many small components on busy
+plates): use `hues: [green]` or quality fast. CPU only (OpenCV); GPU not needed so far.
+
+## Root decisions proposed (for ../../../../CLAUDE.md, main thread)
+- D37 as built: seven checks, analysis tier, WARN by default (`Check.default_severity`),
+  optional mattes/edit (`CheckContext.used_inputs`), thresholds dark/bright/spill/chatter 25,
+  holes 32, grain 34, sharpness 40 (sharpness requires mattes); budget 10 per shot.
+- Mattes are what make the detectors reliable: with mattes every detector except hard edges
+  reaches >= 5/8 detection at precision >= 0.86; from the final alone the dark fringe is weak
+  (2/8: physics, no dip when the element is darker than the background).

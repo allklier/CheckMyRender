@@ -227,6 +227,11 @@ class DarkFringe(AnalysisCheck):
   background mode) for checks that set torch/OpenCV threads (not enforced by cmr).
 - CheckContext gained (additive): `inputs` (JobInputs or None), `ffmpeg_bin`, `ffprobe_bin`,
   `threads`. Check gained `media_kinds`, `requires_inputs`.
+- D37 additions (additive): `Check.default_severity` (default "fail"; the profile entry's
+  `severity` wins; comp.* use "warn"); `CheckContext.used_inputs` (list): OPTIONAL job inputs a
+  check actually used (comp.* append "mattes"/"edit" when given and read); the engine reports
+  `requires_inputs + used_inputs` in report 1.6 `inputs.used`. Optional inputs never SKIP.
+  Comp checks: src/cmr/checks/comp/CLAUDE.md.
 - Built-in: `image.nonfinite` (sequence only, off in stock profiles): NaN/Inf per frame over ALL
   channels; one finding per run of affected (sampled) frames with max pixel count and channels.
 - `cmr doctor`: `analysis tier: available (numpy V, OpenImageIO V, cv2 V, torch V, akcommon V)` /

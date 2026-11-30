@@ -115,6 +115,7 @@ class Check:
     # sequence-only check is left out of a movie run (logged), so movie reports do not change.
     media_kinds: tuple[str, ...] = ("file",)
     requires_inputs: tuple[str, ...] = ()   # job inputs used (D38; analysis.AnalysisCheck)
+    default_severity: str = "fail"          # profile `severity` when the entry has none (D37: warn)
 
     def taps(self, ctx: "CheckContext") -> list[Tap]:
         return []
@@ -264,6 +265,9 @@ class CheckContext:
     ffmpeg_bin: str = "ffmpeg"
     ffprobe_bin: str = "ffprobe"
     threads: int | None = None   # thread budget of the run (filter threads; run mode, D26)
+    # optional job inputs the check actually used (D37: mattes, edit); reported like
+    # requires_inputs in report 1.6 `inputs.used`
+    used_inputs: list = field(default_factory=list)
 
     def finding(self, message: str, severity=None, **kw) -> Finding:
         return Finding(check_id=self.check_id,
@@ -586,7 +590,7 @@ def run_file(path: Path, spec: dict, profile: dict, ffmpeg_bin="ffmpeg", ffprobe
         params = {k: v for k, v in cfg.items() if k not in RESERVED_KEYS}
         quality = cfg.get("quality", "high")
         try:
-            sev = Severity.parse(cfg.get("severity", "fail"))
+            sev = Severity.parse(cfg.get("severity", check.default_severity))
             if quality not in check.qualities:   # value itself checked by PROFILE_SCHEMA
                 raise ValueError(f"quality {quality!r} not implemented "
                                  f"(supports: {', '.join(check.qualities)})")
@@ -699,9 +703,9 @@ def run_file(path: Path, spec: dict, profile: dict, ffmpeg_bin="ffmpeg", ffprobe
         for f in out:
             f.quality = ctx.quality
         findings.extend(out)
-        if check.requires_inputs and not all(f.severity in (Severity.SKIPPED, Severity.ERROR)
-                                             for f in out):
-            for name in check.requires_inputs:
+        in_used = tuple(dict.fromkeys(check.requires_inputs + tuple(ctx.used_inputs)))
+        if in_used and not all(f.severity in (Severity.SKIPPED, Severity.ERROR) for f in out):
+            for name in in_used:
                 used.setdefault(name, []).append(ctx.check_id)
         t3 = time.monotonic()
         clog.info("done in %.3f s (records %.3f, detect %.3f, evaluate %.3f): %d candidate(s), "
