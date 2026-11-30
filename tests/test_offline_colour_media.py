@@ -19,6 +19,11 @@ pytestmark = [pytest.mark.skipif(not shutil.which("ffmpeg"), reason="ffmpeg not 
               pytest.mark.skipif(bool(analysis.missing_modules(TIER)),
                                  reason="analysis tier not installed")]
 W, H, OW, OH, N, HANDLES = 384, 216, 320, 180, 30, 3
+# RGB -> Y'CbCr explicitly as BT.709 limited range: ffmpeg 6.1 converts an untagged RGB input
+# with the BT.601 matrix even when the output is tagged bt709 (7.1 follows the output tags),
+# which made the offline's colours wrong by up to ~5 DE on 6.1 (`-h filter=scale` on 6.1.1 and
+# 7.1.1: out_color_matrix bt709, out_range tv)
+YUV709 = "scale=out_color_matrix=bt709:out_range=tv,format=yuv420p"
 
 
 def scene(seed, n):
@@ -71,7 +76,7 @@ def cut(tmp_path_factory):
     bad = np.linalg.inv(cs.rgb_to_rgb("sgamut3cine", "ap1"))
     off = subprocess.Popen(
         ["ffmpeg", "-v", "error", "-f", "rawvideo", "-pix_fmt", "rgb48le", "-s", f"{OW}x{OH}",
-         "-r", "24", "-i", "-", "-vf", "drawbox=x=10:y=10:w=90:h=24:color=white:t=fill",
+         "-r", "24", "-i", "-", "-vf", "drawbox=x=10:y=10:w=90:h=24:color=white:t=fill," + YUV709,
          "-c:v", "libx264", "-crf", "18", "-pix_fmt", "yuv420p", "-color_range", "tv",
          "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709",
          str(d / "offline.mov")], stdin=subprocess.PIPE)
