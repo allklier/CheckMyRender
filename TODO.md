@@ -9,6 +9,7 @@ what exists. Decision numbers (Dn) are in CLAUDE.md. Priority: P1 soon, P2 next,
 - P1 Engine: `finding.verifier` is overwritten when an ML verifier is registered; make it a chain.
 - P2 Blanking: planted masks inside a fade from black at an already black edge read as `transition` (known gap).
 - P2 Loudness: finer true-peak measurement (ebur128 prints linear with 3 decimals; ~0.011 dB steps near -2 dBTP).
+- P2 Installer: free-space estimate for `--with-analysis --analysis-torch cuda` is too low (real env on a Flame workstation: 12 GB, the notes say ~4.4 GB download / 2.6 GB CPU env); measure and fix the estimate.
 - P2 Probe: fall back to the MOV `colr` atom / frame tags when ffprobe 5.x returns unknown colour (only matters for `--use-system-ffmpeg`).
 - P2 DNxHD/MXF seek precision (blanking context evidence differs by one frame across ffmpeg builds); strict compare ignores evidence internals.
 - P2 Metadata findings cannot be waived (D17): metadata waivers; waivers for content that moved in time; reviewer identities.
