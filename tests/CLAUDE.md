@@ -233,7 +233,10 @@ clean folder exit 0, FILE argument wins + mismatch WARN text, no conforming file
   (numpy only; vocabulary, transfer reference points, matrices pinned from colour-science,
   robust fit, neighbour rule, naming vs exposure/balance), `tests/test_offline_colour_media.py`
   (slow ~11 s, full tier: 4 synthetic shots, EDL cut points, a confused shot flagged + named,
-  bad colour name = ERROR). Surrogate validation (not a test): `tests/offline/make_surrogate.py
+  bad colour name = ERROR; the fixture converts RGB -> Y'CbCr explicitly with
+  `scale=out_color_matrix=bt709:out_range=tv`: ffmpeg 6.1 uses BT.601 for an untagged RGB input
+  and the test then failed to name the confusion on /usr/bin/ffmpeg 6.1.1; now identical numbers on
+  6.1.1 and 7.1.1). Surrogate validation (not a test): `tests/offline/make_surrogate.py
   OUTDIR --slog3 CLIP --rec709 CLIP --log3g10 CLIP` (stock clips by path, refuses a checkout).
 - Tier env for tests: a conda env with python 3.12, pyyaml, jsonschema, pytest, ffmpeg 7.1.1,
   py-openimageio, py-opencv, pytorch cpu + the akcommon wheel; run with `PYTHONNOUSERSITE=1

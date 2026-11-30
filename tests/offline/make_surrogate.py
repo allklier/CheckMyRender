@@ -32,6 +32,8 @@ HANDLES = 6
 FPS = "24000/1001"
 FIRST = 1001
 FONT = "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"
+# explicit BT.709 limited-range Y'CbCr: ffmpeg 6.1 would use BT.601 for the untagged RGB input
+YUV709 = "scale=out_color_matrix=bt709:out_range=tv,format=yuv420p"
 # (source, first, last+1 of the CUT range); the final carries HANDLES more on each side
 SHOTS = [("rec709", 12, 62), ("slog3", 12, 62), ("log3g10", 8, 58), ("slog3", 130, 180),
          ("rec709", 82, 132), ("slog3", 235, 285), ("slog3", 320, 370)]
@@ -153,7 +155,7 @@ def main(argv=None):
                           f"enable='between(n,{pos},{pos + e - s - 1})'")
             pos += e - s
         cmd = [a.ffmpeg, "-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "rgb48le", "-s",
-               f"{ow}x{oh}", "-r", FPS, "-i", "pipe:0", "-vf", ",".join(vf), "-c:v", "libx264",
+               f"{ow}x{oh}", "-r", FPS, "-i", "pipe:0", "-vf", ",".join(vf + [YUV709]), "-c:v", "libx264",
                "-preset", "medium", "-crf", "20", "-pix_fmt", "yuv420p", "-colorspace", "bt709",
                "-color_primaries", "bt709", "-color_trc", "bt709", "-color_range", "tv",
                "-frames:v", str(n_off), str(out / f"offline_{k}.mov")]
