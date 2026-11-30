@@ -7,3 +7,8 @@ CLAUDE.local.md
 docs/slate-*
 docs/sample_slate.png
 build/
+
+# Local sensitive-pattern list (rule 13) and local docs: never committed
+.sensitive-patterns
+docs.local/
+*.token

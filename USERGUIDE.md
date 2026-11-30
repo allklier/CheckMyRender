@@ -670,7 +670,7 @@ always checks the newest version without editing anything:
 
 ```
 input:
-  folder: /Volumes/BFD/Local Jobs/5033_Shellac_TF/25_Review   # absolute, ~ allowed, or relative to the job file
+  folder: /Volumes/Projects/1234_Example/25_Review   # absolute, ~ allowed, or relative to the job file
   pattern: "Color*.mov"          # which files in that folder are candidates (a name glob, not recursive; default "*")
   pick: latest                   # the only value for now
 ```

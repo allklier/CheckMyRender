@@ -51,8 +51,8 @@ def test_input_folder_relative_absolute_home(tmp_path):
     j = tmp_path / "jobs"
     assert job_settings(write_job(j, input={"folder": "../renders"}))["input"]["folder"] == \
         str((tmp_path / "renders").resolve())
-    assert job_settings(write_job(j, input={"folder": "/Volumes/BFD/Local Jobs/25_Review"}))[
-        "input"]["folder"] == "/Volumes/BFD/Local Jobs/25_Review"
+    assert job_settings(write_job(j, input={"folder": "/Volumes/Projects/Local Jobs/25_Review"}))[
+        "input"]["folder"] == "/Volumes/Projects/Local Jobs/25_Review"
     assert job_settings(write_job(j, input={"folder": "~/renders"}))["input"]["folder"] == \
         str(Path.home() / "renders")
 
