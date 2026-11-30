@@ -146,6 +146,12 @@ Results, quality high (fast in brackets where it differs):
 | wholejob | rec709 | 0/7 | - | per shot identical to clean (+-0.05 DE) | job: not named |
 | wholejob | slog3 | 0/7 | - | per shot identical to clean | job INFO: SG3C (0.82 vs balance 5.2) |
 
+Re-run with akcommon 0.1.2 (native OpenCV 4 alignment instead of cmr's stand-in; high; clean
+and planted, both offlines): same flags, names and zero false positives. Numbers moved by at
+most 0.09 DE: planted rec709 15.36 / 7.02 / 6.00 + 0.61 stops (limit 5.71, was 5.85); planted
+slog3 7.95 / 2.955 / 3.88 + 0.51; worst clean shot 1.71 (rec709, was 1.72) and 1.61 (slog3,
+the reframed RED shot, was 1.53), so the weakest margin (ACES2065-1 on the log offline) is
+1.8x (was 1.9x). Every judged shot still hits the 6000-samples-per-frame cap (48000 per shot).
 Margins (planted / worst clean in the same run): SG3C 6.7x (rec709), 5.2x (slog3); AP0 3.1x
 (rec709), 1.9x (slog3, the weakest: farm content is mostly low-saturation greens); exposure
 0.51-0.61 vs <= 0.11 stops; transfer >= 17x.
