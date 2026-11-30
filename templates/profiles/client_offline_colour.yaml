@@ -1,0 +1,46 @@
+# =====================================================================================
+# PROFILE TEMPLATE - colour of a comp/conform against the editorial offline (offline.colour)
+# =====================================================================================
+# Answers "does any shot's colour break from its neighbours when the final is compared with
+# the editorial offline?" - e.g. a plate read with the wrong input colour space (S-Gamut3.Cine
+# used as ACEScg), an ACES2065-1 element used as ACEScg, or an exposure / white-balance change
+# that only one shot has. A shot that breaks gets a WARN with its frames, timecode, the change
+# in plain numbers and, when it matches one, the name of the gamut confusion.
+#
+# Needs (otherwise the check is SKIPPED with a note saying what is missing):
+#   - the analysis tier: install.sh --with-analysis
+#   - the offline in the job file (job.yaml):
+#         inputs:
+#           offline:
+#             file: offline/offline_v3.mov    # the editorial offline (any movie ffmpeg reads)
+#             colour: rec709                  # its colour space; rec709 = display Rec.709 /
+#                                             # BT.1886 (the default). Ungraded camera log:
+#                                             # slog3_sgamut3cine, log3g10_rwg, acescct ...
+#             # edit: offline/offline_v3.edl  # optional: its cut list (otherwise cuts are
+#                                             # found in the picture)
+#   - the final's own colour space: spec sheet `video: {working_space: acescg}` or the
+#     parameter final_colour below. Without either: EXR sequence = acescg, movie = rec709.
+#
+# Works best on a final that holds several shots in cut order (a conform or a stringout of
+# the comps, handles allowed): every shot is compared with its neighbours. A single-shot
+# final can only be compared with the declared colour spaces (whole-job note, INFO).
+#
+# Use:
+#   cmr check sh010_comp_v003.####.exr --job job.yaml      (job.yaml names this profile)
+#
+# Rules of the format: see client_render_check.yaml. To add the check to another profile,
+# copy the `offline.colour:` block into it (or `extends:` this file).
+# =====================================================================================
+profile_version: 1
+name: client_offline_colour
+description: Comp/conform colour against the editorial offline (analysis tier).
+checks:
+  offline.colour:
+    severity: warn            # ALWAYS set it: a check without `severity` defaults to fail
+    quality: high             # high: 8 frames per shot; fast: 3 frames per shot
+    # final_colour: acescg    # the final's colour space (default: spec video.working_space)
+    # threshold_de: 2.5       # smallest colour break reported (CIELAB DE, 90th percentile)
+    # threshold_stops: 0.3    # smallest exposure break reported
+    # spread_factor: 3.0      # limits grow to 3 x the job's typical shot-to-shot difference
+    # neighbours: 2           # shots compared on each side
+    # job_severity: info      # whole-job resemblance to a gamut confusion (weak evidence)

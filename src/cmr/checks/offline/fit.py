@@ -254,7 +254,7 @@ def explain(transform: cs.Transform, work: str, f, M_shot, M_ref, cands=None) ->
     ranked.sort(key=lambda t: t[0])
     out = {"none": round(e_none_dist, 3), "exposure_only": round(e_none, 3),
            "balance": round(e_bal, 3), "balance_gains": [round(float(v), 4) for v in d],
-           "ranked": [(c.key, round(e, 3)) for e, _, c in ranked[:5]]}
+           "ranked": [(c.key, round(e, 3), c.label(work)) for e, _, c in ranked[:5]]}
     if ranked:
         e, g, c = ranked[0]
         out["best"] = {"key": c.key, "label": c.label(work), "error": round(e, 3),
@@ -265,7 +265,7 @@ def explain(transform: cs.Transform, work: str, f, M_shot, M_ref, cands=None) ->
 EXPLAINS = 0.35     # a named confusion leaves at most this share of the deviation unexplained
 
 
-def name_confusion(ex: dict, ratio: float = 0.5, max_error: float = 2.0) -> dict | None:
+def name_confusion(ex: dict, ratio: float = 0.6, max_error: float = 2.0) -> dict | None:
     """The named confusion, or None: the best confusion must leave at most `ratio` of the
     error the balance (exposure/white balance) model leaves, at most EXPLAINS of the
     deviation itself (a small deviation is matched by something by chance), and at most
@@ -277,4 +277,5 @@ def name_confusion(ex: dict, ratio: float = 0.5, max_error: float = 2.0) -> dict
     out = dict(best)
     if len(ex["ranked"]) > 1 and ex["ranked"][1][1] <= 1.25 * best["error"] + 0.05:
         out["or"] = ex["ranked"][1][0]
+        out["or_label"] = ex["ranked"][1][2]
     return out

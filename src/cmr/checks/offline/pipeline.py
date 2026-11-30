@@ -328,7 +328,7 @@ class Settings:
     neighbours: int = 2
     frames_per_shot: int = 8
     analysis_width: int = 640
-    name_ratio: float = 0.5
+    name_ratio: float = 0.6
     name_max_de: float = 2.0
     named_factor: float = 0.5
     residual_factor: float = 3.0
@@ -339,7 +339,10 @@ def run(ctx, frames, st: Settings) -> dict:
     from akcommon.editorial.match import map_shots
     from akcommon.editorial.noise import combine_floors, shot_floor
     import torch
-    torch.set_num_threads(max(1, ctx.threads or 2))
+    # one torch thread: torch 2.8 (conda-forge CPU build) hit an INTERNAL ASSERT in boolean-mask
+    # indexing (TensorAdvancedIndexing.cpp, thread_count_nonzero) inside akcommon's residual
+    # masks on 2 of 8 surrogate runs with more threads; torch's share of the run is small
+    torch.set_num_threads(1)
     compat = ecc_compat()
     transform = cs.Transform(st.final_space, st.offline_space)
     off = ctx.inputs.offline
@@ -407,6 +410,10 @@ def run(ctx, frames, st: Settings) -> dict:
         except ShotSkip as e:
             r.skip = str(e)
             continue
+        except Exception as e:     # one shot must not take the whole check down
+            LOG.error("shot %d: analysis failed", idx + 1, exc_info=True)
+            r.skip = f"analysis failed: {type(e).__name__} (details in the log)"
+            continue
         r.align.update(info)
         r.samples = len(f)
         sf = F.ShotFit(s["id"], f, o).fit(transform)
@@ -460,7 +467,11 @@ def run(ctx, frames, st: Settings) -> dict:
         Mc = F.consensus(r.fit.M for r in good)
         ident = np.concatenate([np.eye(3), np.zeros((3, 1))], axis=1)
         ex = F.explain(transform, work, pool_f, Mc, ident)
-        out["job"] = {"consensus": np.round(Mc, 4).tolist(), "explain": ex,
-                      "named": F.name_confusion(ex, st.name_ratio, st.name_max_de),
+        # named only against a scene-referred offline: a display offline's editorial look
+        # (and our stand-in tone map) dominates the absolute relationship (surrogate: the
+        # planted whole-job confusion ranked 4th of 18 candidates, offline/CLAUDE.md)
+        named = None if st.offline_space.display else \
+            F.name_confusion(ex, st.name_ratio, st.name_max_de)
+        out["job"] = {"consensus": np.round(Mc, 4).tolist(), "explain": ex, "named": named,
                       "describe": F.describe(transform, pool_f, Mc, ident)}
     return out

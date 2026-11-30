@@ -126,8 +126,8 @@ class OfflineColour(AnalysisCheck):
             if ev.get("named"):
                 n = ev["named"]
                 msg += f". Matches a gamut confusion: {n['label']}"
-                if n.get("or"):
-                    msg += f" (or {n['or']})"
+                if n.get("or_label"):
+                    msg += f" (or: {n['or_label']})"
             out.append(ctx.finding(msg, frame_start=c.frame_start, frame_end=c.frame_end,
                                    candidate=c, evidence=[ev]))
         job = res.get("job")

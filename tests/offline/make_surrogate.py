@@ -3,7 +3,7 @@ the FINAL as scene-linear ACEScg EXR sequences (with handles) and an editorial O
 small H.264 with burn-ins, reframes and a mild temp look; defects are planted per variant.
 
     python tests/offline/make_surrogate.py OUTDIR --slog3 CLIP --rec709 CLIP --log3g10 CLIP
-        [--width 1920] [--variants clean planted wholejob] [--offlines rec709 slog3]
+        [--width 1920] [--variants clean planted wholejob transfer] [--offlines rec709 slog3]
 
 Needs numpy, OpenImageIO, akcommon (the analysis tier) and an ffmpeg with drawtext/libx264.
 The clips are given by path (nothing about them is stored here): an S-Log3/S-Gamut3.Cine clip
@@ -41,6 +41,16 @@ TEMP_TEXT = (1, 2, 3)                 # shots with a "TEMP" overlay in the offli
 PLANTED = {1: "sgamut3cine_as_ap1", 3: "ap0_as_ap1", 5: "exposure_balance"}
 SOURCE_SPACE = {"slog3": ("slog3", "sgamut3cine"), "log3g10": ("log3g10", "rwg"),
                 "rec709": ("bt1886", "bt709")}
+
+
+TRANSFER_SHOT = {3: "slog3_code_as_linear"}   # variant "transfer": encoded plate used as linear
+
+
+def defect_apply(kind: str, good_ap1: np.ndarray) -> np.ndarray:
+    """The bad final for one planted defect from the good final (AP1 linear)."""
+    if kind == "slog3_code_as_linear":     # S-Log3 code values of the S-Gamut3.Cine plate
+        return cs.from_linear(good_ap1 @ cs.rgb_to_rgb("ap1", "sgamut3cine").T, "slog3")
+    return good_ap1 @ np.linalg.inv(defect_matrix(kind)).T
 
 
 def defect_matrix(kind: str) -> np.ndarray:
@@ -115,7 +125,7 @@ def main(argv=None):
     ap.add_argument("--width", type=int, default=1920)
     ap.add_argument("--offline-width", type=int, default=960)
     ap.add_argument("--variants", nargs="+", default=["clean", "planted", "wholejob"])
-    ap.add_argument("--offlines", nargs="+", default=["rec709", "slog3"])
+    ap.add_argument("--offlines", nargs="*", default=["rec709", "slog3"])
     ap.add_argument("--ffmpeg", default="ffmpeg")
     ap.add_argument("--ffprobe", default="ffprobe")
     a = ap.parse_args(argv)
@@ -153,7 +163,7 @@ def main(argv=None):
     for f in folders.values():
         f.mkdir(exist_ok=True)
     manifest = {"fps": FPS, "first": FIRST, "handles": HANDLES, "shots": [],
-                "variants": {"clean": {}, "planted": PLANTED,
+                "variants": {"clean": {}, "planted": PLANTED, "transfer": TRANSFER_SHOT,
                              "wholejob": {i: "sgamut3cine_as_ap1" for i in range(len(SHOTS))}}}
     fno, off_pos = FIRST, 0
     import cv2
@@ -169,10 +179,10 @@ def main(argv=None):
                 p = folder / f"sh.{fno + k:04d}.exr"
                 if p.exists() or p.is_symlink():
                     p.unlink()
-                if kind is None and v != "clean" and "clean" in folders:
+                if kind is None and v != "clean" and (out / "final_clean").is_dir():
                     p.symlink_to(Path("..") / "final_clean" / p.name)
                     continue
-                img = fr if kind is None else fr @ np.linalg.inv(defect_matrix(kind)).T
+                img = fr if kind is None else defect_apply(kind, fr)
                 write_exr(p, img)
         for k in range(HANDLES, HANDLES + e - s):           # the offline has the cut range only
             g = good[k]
