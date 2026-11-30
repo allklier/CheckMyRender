@@ -27,6 +27,7 @@ after the installer. Commands below are written for either; the guide calls it `
 | Ad spot, short form (5 s slate + 2 s black, no tail) | `specs/spec_spot_short_form.yaml` | `profiles/client_delivery.yaml` | |
 | Ad spot with slate reading (needs tesseract) | `slate/spec_spot_slated.yaml` | stock `spot_render`, `spot_review`, `spot_delivery` | `slate/job.yaml`, `slate/deliverables.csv`, `slate/slates/slate_template.yaml` |
 | Colour / comp interim, picture only (graded or log, no audio) | `specs/spec_colour_interim_noaudio.yaml` | `profiles/client_colour_interim.yaml`, or stock `colour_interim` / `log_interim` (all three load with this spec; no other profile does, they ask the spec for audio values) | |
+| Comp / conform colour against the editorial offline (analysis tier; job file `inputs: offline:`) | any spec; set `video: {working_space: acescg}` | `profiles/client_offline_colour.yaml` | offline movie (+ its edit) named in job.yaml |
 | Folder of renders overnight | (one of the above) | (one of the above) | `automation/overnight_qc.sh`, `automation/summarize_reports.py` |
 
 ## Suggested folder layout and names

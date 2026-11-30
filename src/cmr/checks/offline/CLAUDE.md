@@ -1,0 +1,185 @@
+# src/cmr/checks/offline - checks against the editorial offline (D36)
+
+`offline.colour` (analysis tier, D39; job input `offline`, D38). Files: `colourspace.py`
+(vocabulary, primaries, transfer functions, tone map, CIELAB; numpy), `fit.py` (robust fit,
+neighbour rule, description, confusion naming; numpy, no media), `pipeline.py` (media:
+akcommon editorial steps, sampling, verdicts), `check.py` (plugin, params, findings). Importing
+the package imports no numpy. Tests: `tests/unit/test_offline_colour.py` (smoke + synthetic),
+`tests/test_offline_colour_media.py` (slow, ~11 s: 4 synthetic shots, EDL cut points, shot 3
+S-Gamut3.Cine-as-ACEScg: flagged 16.7 DE vs <= 0.28 DE, named; bad colour name = ERROR),
+surrogate builder
+`tests/offline/make_surrogate.py` (stock clips by path, never in the repo).
+
+## Contract
+- Requirements: modules numpy, cv2, torch, akcommon (+ the frame source's); input `offline`.
+  Missing = SKIPPED with the install/input hint (analysis.AnalysisCheck). Unknown colour space
+  name (offline `colour`, spec `video.working_space`, param `final_colour`) = ERROR
+  "configuration error: unknown colour space ..." (raised in `taps()`, before the pass).
+- The final = the file checked (EXR sequence or movie), holding the shots in cut order
+  (conform / stringout of comps; handles allowed). The offline = record side, the final =
+  source side (akcommon conventions).
+- Findings: per breaking shot one finding at the profile severity (template sets WARN; a
+  profile entry without `severity` is FAIL by the engine default), frames = the final's frames
+  of the mapped part of the shot (handles excluded), message = which limits broke + plain
+  numbers + named confusion. Unmapped / unaligned shots: SKIPPED with frames and reason. One
+  PASS summary per run (always, also next to WARNs) whose evidence holds every shot's numbers
+  (`kind: summary`: transform, thresholds, floor, mapping, job, shots[]). Whole-job note
+  (`kind: job`) at `job_severity` (INFO) only when named (scene-referred offline only).
+- Evidence per shot (`kind: shot`): shot (1-based offline order), offline_frames [in, out),
+  final_frames [in, out), samples, frames, reg_error_px, masked_share, residual_share,
+  neighbours {colour_de, stops, per [(DE, stops)], shots, reference_shot}, breaks
+  [colour|exposure|fit], explain {none, exposure_only, balance, balance_gains, ranked [(key, DE,
+  label)], best}, named, match {deviation, balance, best, best_error}, describe, fit (3x4),
+  fit_residual_de, floor_de, mapping_notes. Numbers only (D34).
+- Params (all optional): final_colour, threshold_de 2.5, threshold_stops 0.3, spread_factor 3,
+  floor_factor 1, residual_factor 3, neighbours 2, frames_per_shot (high 8 / fast 3),
+  analysis_width 640, name_ratio 0.6, name_max_de 2.0, named_factor 0.5, job_severity info.
+  Quality: fast = 3 frames per shot (the final is still scanned completely for the mapping).
+
+## Colour vocabulary and transforms (decided by this agent; for root D36)
+- Names: aliases `rec709` (bt1886/bt709, display; the offline default), `acescg`, `aces`/
+  `aces2065-1`, `acescct`, `slog3_sgamut3cine`, `slog3_sgamut3`, `lin_sgamut3cine`,
+  `lin_sgamut3`, `lin_rec709`, `lin_rec2020`, `lin_p3d65`, `lin_awg3`, `lin_awg4`,
+  `log3g10_rwg`, `lin_rwg`; generic `TRANSFER.PRIMARIES` (transfers linear bt1886 slog3
+  acescct log3g10; primaries bt709 bt2020 p3d65 ap0 ap1 sgamut3cine sgamut3 awg3 awg4 rwg).
+  The job schema's `colour` pattern already allows `.`; no `{transfer, primaries}` mapping
+  form (it would need a schema change for no gain).
+- The final's space: check param `final_colour` > spec `video.working_space` (new optional
+  spec key, a job fact per D3) > default by kind: EXR sequence `acescg`, movie `rec709`. The
+  source is recorded in the summary (`transform.final_from`).
+- Comparison domain: linear light in the OFFLINE's primaries. Final: decode transfer (display
+  finals: BT.1886 EOTF then inverse tone map), 3x3 to the offline's primaries (CAT02 between
+  ACES white and D65). Offline: decode transfer; display offlines additionally through the
+  inverse tone map (code > 0.97 or < 0.02 in any channel is not sampled). Distances: CIELAB
+  DE76 of the TONE-MAPPED values (`Transform.view_lab`) for every offline kind, so numbers are
+  comparable between display and log offlines.
+- Tone map: Reinhard L/(1+L) per channel. Deliberately simple: only relative shot-to-shot
+  changes are judged; it does not model the offline's real look (that is why the whole-job
+  comparison is not used for display offlines, below).
+- Sources, every constant (module docstring): ITU-R BT.709-6, BT.2020-2, BT.1886; SMPTE ST
+  2065-1 (AP0); Academy S-2014-004 (ACEScg/AP1), S-2016-001 (ACEScct); Sony S-Gamut3.Cine/
+  S-Log3 technical summary; ARRI LogC (AWG3) and LogC4 (AWG4) papers; RED REDWideGamutRGB/
+  Log3G10 white paper (v3 curve, 0.01 offset); SMPTE EG 432-1 (P3); SMPTE RP 177 (NPM); CIE
+  159:2004 (CAT02); CIE 15:2004 (CIELAB); Reinhard et al. 2002 (tone map).
+- Verification of constants (2026-11-30): every primaries/white pair identical to
+  colour-science 0.4.7 `RGB_COLOURSPACES` (an independent implementation citing the same
+  documents; RecoverTheLUT's venv, not a cmr dependency); NPMs equal to 1e-10 (AWG3, RWG 4e-7:
+  colour-science uses the published rounded matrices); `rgb_to_rgb` vs
+  `matrix_RGB_to_RGB(..., "CAT02")` for all 100 pairs: max 1.3e-6; S-Log3, ACEScct, Log3G10
+  encode/decode vs colour-science: identical (0.0); S-Log3(0.18) = 420/1023, ACEScct(0.18) =
+  0.41359, Log3G10(0.18) = 0.33333. Unit tests pin two matrices from that run.
+
+## Method (pipeline.py)
+1. Offline cuts + overlay holdouts: akcommon `analyze_stringout` (StringoutParams(sha1=False),
+   CPU). With `inputs.offline.edit`: shots from the edit (top track wins, edit frame 0 =
+   offline frame 0; UNVERIFIED on real exports; a read error falls back to the picture cuts).
+2. Final: every frame read once at 256 px wide, converted to offline code values: uint8 luma
+   for the mapping and a lossless FFV1 copy (temp dir) for `analyze_stringout` (final cuts);
+   with the job `edit`: `ctx.inputs.cuts()` instead.
+3. `match.map_shots` (rank-equalised luma, colour-blind). Gap fill (`fill_gaps`): an offline
+   shot left unmapped (a cut in the final not detected, e.g. a jump cut inside one take, as in
+   the surrogate) is searched between its mapped neighbours with `match.fine_offset`
+   (min_score 0.5); noted in `mapping_notes`.
+4. Per mapped shot: `frames_per_shot` frames (usable frames, 2 frames from the ends, evenly
+   spaced); offline at 640 px, final at the same pixel scale (<= 2 x 640); `align_frames`
+   (final -> offline). Samples: inside the footprint, valid, not residual, not held out, box
+   blur 5 px on both sides, local luma std <= 0.03 (TEXTURE_MAX: flat areas only; edges with
+   sub-pixel misregistration gave 17 % of samples > 8 DE on a busy city shot before), offline
+   not clipped, final > 0; up to 6000 per frame.
+   Holdouts: text and burn-in always; `static_overlay` only while it covers <= 25 % of the
+   frame (akcommon marked 65 % of a locked-off city shot as "static overlay").
+5. Fit: 3x4 affine o ~ M [f, 1], least squares on residuals relative to the sample's offline
+   luminance, Tukey biweight IRLS (c 4.685 x MAD). Fit residual = median DE of the offline vs
+   its own fit. Noise floor: akcommon `noise.shot_floor` (src = final in offline code values,
+   cell 1/255; residual = CIELAB of offline minus own fit; Euclidean = DE76), job floor =
+   `combine_floors`.
+6. Neighbour rule (`fit.neighbour_scores`): for shot s and neighbour n (up to `neighbours` each
+   side) on s's OWN samples: exposure = median log2 luminance ratio of the final seen through
+   M_n vs the offline (M_s); colour = 90th percentile DE after removing that exposure (gamut
+   errors hit saturated colours; a median sits on the near-neutral majority). Shot score =
+   LOWER median over neighbours (2 neighbours: must differ from both; 4: from 3). Reference for
+   describe/explain = the neighbour at that lower median (a consensus matrix was contaminated
+   by bad neighbours and named a clean shot once).
+7. Limits: colour = max(threshold_de, spread_factor x lower quartile of all shot scores,
+   floor_factor x job floor); exposure = max(threshold_stops, spread_factor x lower quartile);
+   fit residual = residual_factor x median residual (>= 3 shots). Lower quartile, not median:
+   with 3 of 7 shots planted the median rose to 2.3 and hid a planted shot.
+8. Naming (`fit.explain`, `fit.name_confusion`): models applied in the FINAL's working space
+   relative to the reference, each with a free exposure gain: exposure only, balance (per
+   channel gains), and 2 x 9 gamut confusions (other primaries -> working: "footage used as
+   working without conversion", D = M other->work; and working -> other: "converted as if it
+   were other"). Named when best confusion error <= 0.6 x balance error, <= 0.35 x the
+   deviation itself (EXPLAINS: small deviations are matched by something by chance) and <= 2.0
+   DE; a runner-up within 25 % is listed ("or: ..."; S-Gamut3.Cine and AWG3 are close). D9
+   refinement: a named shot is reported from `named_factor` (0.5) x the colour limit.
+9. Whole job: consensus (element-wise median) of all fits vs the identity relationship, same
+   explain; named only for a SCENE-REFERRED offline (display: the look dominates, see limits).
+- torch runs single-threaded (torch 2.8 conda CPU build hit an INTERNAL ASSERT in boolean
+  indexing inside akcommon's residual masks on 2 of 8 runs with more threads); a failing shot
+  is SKIPPED ("analysis failed ... details in the log"), never the whole check.
+- Needs akcommon >= 0.1.2 (installer pin): v0.1.1 alignment called the OpenCV-5-only
+  `cv2.findTransformECCWithMask` and failed on cmr's OpenCV 4.12; cmr carried a stand-in
+  (`ecc_compat`) until 0.1.2 fixed it upstream (removed 2026-11-30).
+
+## Validation on the surrogate (2026-11-30)
+Builder `tests/offline/make_surrogate.py`: 7 shots from three cleared stock clips (S-Log3/
+S-Gamut3.Cine 4K ProRes x4, display Rec.709 4K x2, RED Log3G10/RWG x1), 50-frame cut ranges,
+final = ACEScg EXR half/ZIP 1920x1080 with 6-frame handles (434 frames), offline = 960x540
+H.264 crf 20 with a timecode burn-in, a "TEMP" text on 3 shots, 85 % reframes on 2 shots,
+per-shot editorial balance (sigma 0.08 stop, 2 %), plus a look (+15 % saturation, x1.2) for the
+display offline; the log offline (`slog3_sgamut3cine`) has no look. Planted (variant
+`planted`): shot 2 S-Gamut3.Cine values used as ACEScg, shot 4 ACES2065-1 values used as
+ACEScg, shot 6 +0.5 stop with R +8 % / B -6 %; `transfer`: shot 4 S-Log3 CODE values used as
+linear ACEScg; `wholejob`: every shot S-Gamut3.Cine-as-ACEScg. Final cut between shots 6 and 7
+(same take) is not detected by the stringout (d 1.55 vs 0.3 background): gap fill maps it.
+
+Results, quality high (fast in brackets where it differs):
+
+| variant | offline | flagged | false pos. | numbers (colour DE / stops; limit) | named |
+|---|---|---|---|---|---|
+| clean | rec709 | 0/7 | 0 | max 1.72 (fast 1.73) / 0.08; limit 2.5 | - |
+| clean | slog3 | 0/7 | 0 | max 1.53 (fast 2.04) / 0.01; limit 2.5 | - |
+| planted | rec709 | 3/3 | 0 | 15.4, 7.1, 6.0 + 0.61 stops; clean shots 1.5-2.3; limit 5.8 | SG3C (fast: AWG3, or SG3C), AP0; exposure shot not named |
+| planted | slog3 | 3/3 | 0 | 7.95, 2.96 (via named limit 1.61; plain limit 3.22), 3.83 + 0.51 stops; clean max 1.53 | SG3C, AP0 |
+| transfer | rec709 | 1/1 | 0 | 40.4 + 0.79 stops, fit residual 6.0 (limit 1.84) | none |
+| transfer | slog3 | 1/1 | 0 | 30.0 + 0.77 stops, fit residual 4.9 (limit 3.18) | none |
+| wholejob | rec709 | 0/7 | - | per shot identical to clean (+-0.05 DE) | job: not named |
+| wholejob | slog3 | 0/7 | - | per shot identical to clean | job INFO: SG3C (0.82 vs balance 5.2) |
+
+Re-run with akcommon 0.1.2 (native OpenCV 4 alignment instead of cmr's stand-in; high; clean
+and planted, both offlines): same flags, names and zero false positives. Numbers moved by at
+most 0.09 DE: planted rec709 15.36 / 7.02 / 6.00 + 0.61 stops (limit 5.71, was 5.85); planted
+slog3 7.95 / 2.955 / 3.88 + 0.51; worst clean shot 1.71 (rec709, was 1.72) and 1.61 (slog3,
+the reframed RED shot, was 1.53), so the weakest margin (ACES2065-1 on the log offline) is
+1.8x (was 1.9x). Every judged shot still hits the 6000-samples-per-frame cap (48000 per shot).
+Margins (planted / worst clean in the same run): SG3C 6.7x (rec709), 5.2x (slog3); AP0 3.1x
+(rec709), 1.9x (slog3, the weakest: farm content is mostly low-saturation greens); exposure
+0.51-0.61 vs <= 0.11 stops; transfer >= 17x.
+Whole-job limit (D36 known limit), measured: the neighbour rule is blind to it by design. Job
+vs declared spaces: display offline: 25.6 DE from identity vs 17.0 DE for the CLEAN job (look +
+stand-in tone map alone), the true confusion ranks 4th of 18: not detectable, so not reported.
+Scene-referred offline: 8.4 DE vs 1.06 (clean) / 1.59 (transfer variant), best = the true
+confusion at 0.82 DE: reported as INFO.
+Runtime (dev machine, `heavy` fast mode, other agents' jobs running; final 434 x 1080p EXR,
+7 shots): high ~50 s = final scan 12 s (26-28 ms/frame read + convert), offline stringout 1-2 s,
+per shot 4.4-5.3 s (8 frames: decode, align, sample, fit); fast ~31 s (3 frames, per shot
+2.0-2.5 s). With torch multi-threaded (before the assert fix): 2.8 s / 1.2 s per shot.
+Fast mode on all 8 variants: same flags, same false positives (none), same names except the
+display-offline SG3C shot, named "ARRI Wide Gamut 3 ... (or: S-Gamut3.Cine ...)"; worst clean
+shot 1.73 (rec709) / 2.04 (slog3) DE against the 2.5 limit (the tightest margin measured).
+A UHD EXR frame reads in ~0.2 s (7.5x HD), so a UHD final scans at ~5 frames/s: about 90 s
+per 434 frames.
+
+## Known limits / open
+- Partial-frame confusion (one comp element in the wrong space) is outvoted by the robust
+  whole-frame fit: not detected. Tile-wise fits are the next step if needed.
+- Single-shot finals: no neighbours; only the whole-job note (scene-referred offline).
+- Real offlines' per-shot grading spread is unknown: the surrogate uses 0.08 stop / 2 %; the
+  quartile-based limits adapt, but calibrate on a real job before trusting the defaults.
+- "linear S-Log3/SGamut3.Cine" offline of the original job was read as an S-Log3-ENCODED
+  offline (`slog3_sgamut3cine`); a truly linear-light 8-bit offline (`lin_sgamut3cine`)
+  is supported by name but not validated (8-bit linear quantisation).
+- Mapping uses whole-frame descriptors; 85 % reframes mapped fine; stronger crops UNVERIFIED.
+- Fast mode still scans every final frame (mapping); UHD finals cost ~0.2 s per frame.
+- Offline edit placement (edit frame 0 = offline frame 0) and the job `edit` path: UNVERIFIED
+  on real exports.

@@ -1578,6 +1578,90 @@ loudness weighting is UNVERIFIED; at 29.97 a clipped frame can be reported 1 fra
 a loudness check on a file whose head/tail layout does not fit the file is SKIPPED, not an
 ERROR.
 
+### offline.colour: colour against the editorial offline
+
+For comps and conforms: compares the final with the **editorial offline** supplied with the
+job and reports the shots whose colour **breaks from their neighbours**. It does not ask "does
+the final match the offline" (the offline has burn-ins, reframes, another resolution and an
+editorial look) but "where does the relationship between final and offline change". Typical
+catch: one plate read with the wrong input colour space (S-Gamut3.Cine footage used as ACEScg
+makes that shot reddish/desaturated while every intermediate render looked fine), an
+ACES2065-1 element used as ACEScg, or an exposure or white-balance change on one shot.
+
+Needs the analysis tier (`install.sh --with-analysis`) and the offline in the job file;
+without either the check is SKIPPED with a note naming what is missing. Off in every stock
+profile; turn it on in a job profile (template `templates/profiles/client_offline_colour.yaml`):
+
+```yaml
+# job.yaml
+inputs:
+  offline:
+    file: offline/offline_v3.mov   # the editorial offline (a movie ffmpeg can read)
+    colour: rec709                 # its colour space; default rec709
+    # edit: offline/offline_v3.edl # optional cut list of the offline
+```
+```yaml
+# spec sheet: the final's own colour space (job fact)
+video:
+  working_space: acescg            # default: acescg for an EXR sequence, rec709 for a movie
+```
+```yaml
+# job profile
+checks:
+  offline.colour:
+    severity: warn                 # always set it: without, a check's problems are FAIL
+```
+
+**Colour space names** (offline `colour`, spec `video.working_space`, parameter
+`final_colour`): `rec709` (display Rec.709 / BT.1886, the default for offlines), `acescg`,
+`acescct`, `aces` (ACES2065-1), `slog3_sgamut3cine`, `slog3_sgamut3`, `lin_sgamut3cine`,
+`lin_rec709`, `lin_rec2020`, `lin_p3d65`, `lin_awg3`, `lin_awg4`, `log3g10_rwg`, `lin_rwg`, or
+any `TRANSFER.PRIMARIES` with TRANSFER one of `linear bt1886 slog3 acescct log3g10` and
+PRIMARIES one of `bt709 bt2020 p3d65 ap0 ap1 sgamut3cine sgamut3 awg3 awg4 rwg` (e.g.
+`slog3.sgamut3cine`). An unknown name is a configuration error.
+
+**How it works.** The offline's cuts (and its burn-ins and text, which are left out) are found
+in the picture, or taken from `inputs: offline: edit:`. The final's cuts come from the job's
+`inputs: edit:` or from the picture. Each offline shot is found in the final by structure
+(colour-blind), handles allowed; a few frames per shot are aligned (reframes and other
+resolutions are fine) and the colour relationship is fitted from pixels that are flat, not
+clipped and present in both. Every shot is compared with up to `neighbours` shots on each side;
+a shot is reported when its colour differs from them by more than the limit, or its exposure
+by more than `threshold_stops`. The limits grow with the job's own shot-to-shot differences
+(the offline's per-shot grading) and with the offline's noise. A change that matches a known
+gamut confusion is **named**, and such a shot is reported from half the colour limit.
+
+```
+  WARN    offline.colour: shot 2: colour relationship differs from neighbour shots 1, 3, 4 by 8.0 DE (limit 3.2). Final vs neighbours: exposure -0.11 stops; balance R +3.9 %, G +1.2 %, B +8.7 %; saturated colours: hue -3.9 deg, chroma -18 %, shift toward magenta. Matches a gamut confusion: S-Gamut3.Cine footage used as ACES AP1 without conversion @ 00:00:02:20-00:00:04:21 (frames 68-117)
+```
+
+Every run also lists one PASS line with the number of shots compared; its evidence in the JSON
+report holds every shot's numbers. Shots that cannot be found in the final or aligned are
+SKIPPED with the reason.
+
+| parameter | default | meaning |
+|---|---|---|
+| `final_colour` | spec `video.working_space`, else acescg (EXR) / rec709 (movie) | the final's colour space |
+| `threshold_de` | 2.5 | smallest colour break reported (CIELAB DE of the 10 % most affected colours) |
+| `threshold_stops` | 0.3 | smallest exposure break reported |
+| `spread_factor` | 3.0 | limits are at least this many times the job's typical shot-to-shot difference |
+| `floor_factor` | 1.0 | colour limit at least this many times the offline's noise floor |
+| `neighbours` | 2 | shots compared on each side |
+| `frames_per_shot` | 8 (high), 3 (fast) | frames aligned and sampled per shot |
+| `named_factor` | 0.5 | a named gamut confusion is reported from this share of the colour limit |
+| `job_severity` | info | severity of the whole-job note (below) |
+
+Other parameters (`analysis_width`, `name_ratio`, `name_max_de`, `residual_factor`) are for
+tuning; see `src/cmr/checks/offline/CLAUDE.md`.
+
+Known limits: a mistake that affects **every shot equally** does not break from the
+neighbours. With a scene-referred offline (camera log, e.g. `slog3_sgamut3cine`) the whole job
+is also compared with the declared colour spaces and a matching confusion is reported as one
+INFO line ("whole job ... resembles ..."); with a display offline (`rec709`) the editorial look
+hides it, and only a comparison with the plate can find it. A mistake in part of the picture
+only (one element of a comp) is outvoted by the rest of the frame. A single-shot final has no
+neighbours. The final must hold the shots in cut order (a conform, or a stringout of comps).
+
 ---
 
 ## 11. Tuning

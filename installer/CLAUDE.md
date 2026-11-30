@@ -524,8 +524,8 @@ guard applies only when that parent holds a `pyproject.toml`); the Mac test run 
   checks the wheel's sha256 against the pin (and SHA256SUMS), then `pip install --no-deps --no-index
   --force-reinstall` (skipped when that version's dist-info is there and nothing changed). Verify
   step: `cmr doctor` must say `analysis tier: available`, else exit 1.
-- Pin: `installer/akcommon.pin` (version 0.1.1, tag v0.1.1, commit c9f1832..., wheel sha256
-  4267db03...). build_bundle.sh: `--akcommon-repo DIR` (or env AKCOMMON_REPO) builds from `git
+- Pin: `installer/akcommon.pin` (version 0.1.2, tag v0.1.2, commit cf6f0de..., wheel sha256
+  cf95890d... (v0.1.2 2026-11-30: align works on OpenCV 4; two builds byte-identical, setuptools 78.1)). build_bundle.sh: `--akcommon-repo DIR` (or env AKCOMMON_REPO) builds from `git
   archive <tag>` with SOURCE_DATE_EPOCH = tag commit time (`pip wheel --no-deps --no-index
   --no-build-isolation`; two builds byte-identical with setuptools 78.1), checks tag -> commit and
   wheel sha256 against the pin; `--akcommon-wheel FILE` uses a given wheel (sha must match);

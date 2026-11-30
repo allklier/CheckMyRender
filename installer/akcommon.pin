@@ -2,7 +2,7 @@
 # from `git archive <tag>` of the akcommon repo with SOURCE_DATE_EPOCH = the tag's commit time
 # (reproducible: two builds gave the same bytes, setuptools 78.1) and refuses a wheel whose sha256
 # differs; install.sh checks the bundled wheel against this sha256 before installing it.
-version=0.1.1
-tag=v0.1.1
-commit=c9f183297913de0b927fb8b2d96cf6419c027d33
-sha256=4267db037e07b79bfed252522f484858da35b8821dea366564734dfb2783e037
+version=0.1.2
+tag=v0.1.2
+commit=cf6f0de4c5964f8f9471320491db722ada63fb8f
+sha256=cf95890de01703c9b38b7fe6178d23eb0399ddf60c029d088ee251774c96b6da
