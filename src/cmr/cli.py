@@ -56,6 +56,7 @@ LOG = log.get("cli")
 # option values / bare words that are never private (kept verbatim in the logged command line)
 SAFE_OPTS = {"--mode", "--fail-on", "--log-level", "--report", "--filter-threads", "--quality",
              "--max-findings", "--finding", "--max-severity", "--edge", "--channel", "--class",
+             "--region", "--raster",
              "-n", "--last"}
 SAFE_WORDS = {"check", "waive", "probe", "profiles", "list", "show", "doctor", "logs", "path",
               "tail", "collect"}
@@ -265,10 +266,7 @@ def cmd_check(a) -> int:
                     continue
                 log.set_file(r["path"])
                 fp = waivers.Fingerprinter(r["path"], r["timeline"]["fps"], a.ffmpeg, a.ffprobe)
-                waivers.apply(r["findings"], wlist,
-                              lambda w: fp.fingerprint(w["check_id"], w["stream"], w["fingerprint"]["frames"],
-                                                        w["fingerprint"].get("version")),
-                              ws, today, state)
+                waivers.apply(r["findings"], wlist, fp.for_waiver, ws, today, state)
                 r["worst"] = max((f.severity for f in r["findings"]), default=Severity.PASS).name
             log.set_file(None)
             wsum = waivers.summary(a.waivers, wlist, state, today, foreign)
@@ -314,6 +312,16 @@ def _frames(v: str) -> tuple[int, int]:
     return lo, hi
 
 
+def _ints(v: str, n: int, sep: str, opt: str, form: str) -> list[int]:
+    try:
+        out = [int(x) for x in v.split(sep)]
+    except ValueError:
+        out = []
+    if len(out) != n:
+        raise ValueError(f"{opt} {v!r}: use {form} (integer pixels)")
+    return out
+
+
 def _short(path: str, base: str | None) -> str:
     """A media path for listings (D31): relative to the job folder when inside it, else the
     file's base name."""
@@ -352,11 +360,16 @@ def cmd_waive_category(a) -> int:
         kind = waivers.media_kind(a.category)
         if a.edge and kind != "video" or a.channel is not None and kind != "audio":
             raise ValueError("--edge applies to video.* checks, --channel to audio.* checks")
+        if a.raster and not a.region:
+            raise ValueError("--raster needs --region")
+        region = _ints(a.region, 4, ",", "--region", "x,y,w,h") if a.region else None
+        raster = _ints(a.raster, 2, "x", "--raster", "WxH") if a.raster else None
         wl = waivers.load(out) if out.exists() else []
         w = waivers.make_category(waivers.next_id(wl), a.category, a.max_severity, a.reason,
                                   datetime.date.today(), kind=a.kind, edge=a.edge,
                                   channel=a.channel, frames=_frames(a.frames) if a.frames else None,
-                                  expires=waivers.parse_date(a.expires), job=a.stamp)
+                                  expires=waivers.parse_date(a.expires), job=a.stamp,
+                                  region=region, raster=raster)
         wl.append(w)
         waivers.save(out, wl)
     except (OSError, ValueError, ConfigError) as e:
@@ -375,7 +388,8 @@ def cmd_waive(a) -> int:
         return EXIT_ERROR
     base = js["dir"] if js else None
     cat_only = [o for o, v in (("--class", a.kind), ("--edge", a.edge), ("--channel", a.channel),
-                               ("--frames", a.frames), ("--max-severity", a.max_severity))
+                               ("--frames", a.frames), ("--max-severity", a.max_severity),
+                               ("--region", a.region), ("--raster", a.raster))
                 if v is not None]
     if a.category:
         if a.report or a.finding or a.all_check:
@@ -413,8 +427,10 @@ def cmd_waive(a) -> int:
     if not a.finding and not a.all_check:
         for n, fi, fd in allf:
             if waivers.waivable(fd):
+                box = waivers.bbox_of(fd.get("evidence"))[0]
+                reg = f" region {','.join(map(str, box))}" if box else ""
                 print(f"{n:4} {fd['severity']:5} {fd['check_id']}: {fd['message']} @ "
-                      f"{fd['timecode_start']}-{fd['timecode_end']} ({_short(fi['path'], base)})")
+                      f"{fd['timecode_start']}-{fd['timecode_end']}{reg} ({_short(fi['path'], base)})")
         return EXIT_PASS
     if not a.reason:
         print("error: --reason is required to create waivers", file=sys.stderr)
@@ -443,9 +459,8 @@ def cmd_waive(a) -> int:
                 fps_cache[path] = waivers.Fingerprinter(path, fi["timeline"]["fps"], a.ffmpeg, a.ffprobe)
             if waivers.media_kind(fd["check_id"]) == "slate":   # exact OCR text (D27)
                 fp = waivers.text_fingerprint(fd.get("evidence"))
-            else:
-                fp = fps_cache[path].for_range(fd["check_id"], fd["stream"], fd["frame_start"],
-                                               fd["frame_end"])
+            else:   # a finding with a bbox gets a region fingerprint (spatial waivers)
+                fp = fps_cache[path].for_finding(fd)
             w = waivers.make_waiver(waivers.next_id(wl), fd, fp, a.reason, today, expires, a.stamp)
             wl.append(w)
             print(f"{w['id']}: {fd['check_id']} @ {fd['timecode_start']}-{fd['timecode_end']} "
@@ -669,6 +684,12 @@ def main(argv=None) -> int:
     loc.add_argument("--edge", choices=waivers.EDGES, help="--category: picture edge (video checks)")
     loc.add_argument("--channel", type=int, metavar="C", help="--category: audio channel, 1-based")
     w.add_argument("--frames", metavar="A-B", help="--category: inclusive file frame range")
+    w.add_argument("--region", metavar="X,Y,W,H",
+                   help="--category: picture region in pixels (origin top-left); waives "
+                        "findings whose bbox lies mostly inside it (picture checks with a bbox)")
+    w.add_argument("--raster", metavar="WxH",
+                   help="--region: the frame size the region was measured on; files of "
+                        "another size get the region scaled (default: used as is)")
     w.add_argument("--max-severity", choices=waivers.CEILINGS,
                    help="--category (required): waive only findings whose raw severity is at "
                         "most this")
