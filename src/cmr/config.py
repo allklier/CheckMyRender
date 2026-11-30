@@ -168,6 +168,8 @@ def job_settings(path: Path) -> dict:
     out["input"] = None if not inp else {
         "folder": str((base / Path(inp["folder"]).expanduser()).resolve()),
         "pattern": inp.get("pattern", "*"), "pick": inp.get("pick", "latest")}
+    if inp and inp.get("kind"):     # version folders (D31 addendum): `kind: sequence`
+        out["input"]["kind"] = inp["kind"]
     out["inputs"] = job_inputs(data.get("inputs"), base)
     out["waivers_named"] = out["waivers"] is not None
     if out["waivers"] is None:
@@ -280,6 +282,78 @@ def filename_regex(job: dict) -> re.Pattern | None:
 
 VERSION_GROUP = "version"   # named group of job.filename_regex that `pick: latest` sorts by
 REGEX_EXAMPLE = r"^Color_6K_v(?P<version>\d+)\.mov$"
+FOLDER_REGEX_EXAMPLE = r"^SHOT_v(?P<version>\d+)$"
+
+
+def _folder_regex(job: dict, pick: str) -> re.Pattern:
+    """The spec's job.folder_regex compiled, with a `version` group (ConfigError otherwise)."""
+    try:
+        rx = re.compile(job["folder_regex"]) if job.get("folder_regex") else None
+    except re.error as e:
+        raise ConfigError(f"spec job.folder_regex '{job['folder_regex']}' is not a valid regular "
+                          f"expression: {e}") from None
+    if rx is None or VERSION_GROUP not in rx.groupindex:
+        raise ConfigError(
+            f"job input `kind: sequence` with `pick: {pick}` needs the spec's job.folder_regex "
+            f"(matched on the version folder names) with a named group (?P<{VERSION_GROUP}>\\d+) "
+            f"holding the version number, e.g. '{FOLDER_REGEX_EXAMPLE}'" +
+            (f" (the spec's regex '{rx.pattern}' has none)" if rx else " (the spec has none)"))
+    return rx
+
+
+def _pick_version_folder(folder: Path, pattern: str, pick: str, job: dict) -> dict:
+    """`input: {kind: sequence}` (D31 addendum, version folders): candidates are SUBFOLDERS of
+    `folder` matching the glob (dot-folders and files ignored); the version is the `version`
+    group of job.folder_regex on the folder NAME. A candidate counts only when it holds exactly
+    one EXR sequence; when job.filename_regex has a `version` group too and matches the
+    sequence name (`SHOT_v003.####.exr`), both numbers must agree, else a WARN notice (the
+    folder number still decides: the file names are checked by the filename check)."""
+    from . import sequence as seq_mod
+    rx = _folder_regex(job, pick)
+    frx = filename_regex(job)
+    frx = frx if frx is not None and VERSION_GROUP in frx.groupindex else None
+    names = sorted(n for n in os.listdir(folder) if not n.startswith(".")
+                   and fnmatch.fnmatchcase(nfc(n), pattern) and (folder / n).is_dir())
+    notices, ok, seqs = [], {}, {}
+
+    def notice(n, why):
+        notices.append({"severity": "WARN", "file": n, "message": why})
+    for n in names:
+        m = rx.fullmatch(nfc(n))
+        v = m and m.group(VERSION_GROUP)
+        if not m:
+            notice(n, f"folder name does not match job.folder_regex '{rx.pattern}': not "
+                      "considered (check the name)")
+            continue
+        if not (v and v.isascii() and v.isdigit()):
+            notice(n, f"the version group of job.folder_regex is {v!r}, not a number: not considered")
+            continue
+        try:
+            seq = seq_mod.open_sequence(folder / n, read_headers=False)
+        except seq_mod.SequenceError as e:
+            notice(n, f"{e}: not considered (a version folder holds one EXR sequence)")
+            continue
+        fm = frx.fullmatch(nfc(seq.display)) if frx else None
+        fv = fm and fm.group(VERSION_GROUP)
+        if fv and fv.isascii() and fv.isdigit() and int(fv) != int(v):
+            notice(n, f"the folder says version {int(v)} but its sequence {seq.display} says "
+                      f"version {int(fv)} (job.filename_regex): picked by the folder number")
+        ok.setdefault(int(v), []).append(n)
+        seqs[n] = seq.display
+    if not ok:
+        found = ", ".join(names) if names else "nothing"
+        raise ConfigError(f"job input: no folder in {folder} matching {pattern!r} matches "
+                          f"job.folder_regex '{rx.pattern}' and holds one EXR sequence (the "
+                          f"pattern found: {found})")
+    dup = {v: ns for v, ns in ok.items() if len(ns) > 1}
+    if dup:
+        raise ConfigError("job input: several folders have the same version number: " + "; ".join(
+            f"version {v}: {', '.join(ns)}" for v, ns in sorted(dup.items())))
+    version = max(ok)
+    name = ok[version][0]
+    return {"folder": str(folder), "pattern": pattern, "pick": pick, "kind": "sequence",
+            "picked": name, "path": str(folder / name), "sequence": seqs[name],
+            "version": version, "conforming": sum(map(len, ok.values())), "notices": notices}
 
 
 def pick_input(inp: dict, job: dict) -> dict:
@@ -294,6 +368,8 @@ def pick_input(inp: dict, job: dict) -> dict:
     folder, pattern, pick = Path(inp["folder"]), inp.get("pattern") or "*", inp.get("pick") or "latest"
     if not folder.is_dir():
         raise ConfigError(f"job input folder {folder} not found (job.yaml `input: folder:`)")
+    if inp.get("kind") == "sequence":
+        return _pick_version_folder(folder, pattern, pick, job)
     rx = filename_regex(job)
     if rx is None or VERSION_GROUP not in rx.groupindex:
         raise ConfigError(
