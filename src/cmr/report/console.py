@@ -64,9 +64,11 @@ def render(report: dict, verbose: bool = False) -> str:
     sup = f" ({s['suppressed']} not listed but counted; --max-findings 0 lists all)" if s.get("suppressed") else ""
     inp = report.get("input")
     if inp:
-        lines.append(f"INPUT {inp['picked']} (version {inp['version']}, highest of "
-                     f"{inp['conforming']} matching job.filename_regex) from {inp['folder']}, "
-                     f"pattern {inp['pattern']!r}")
+        seq = inp.get("kind") == "sequence"
+        lines.append(f"INPUT {inp['picked']}{'/' + inp['sequence'] if seq else ''} (version "
+                     f"{inp['version']}, highest of {inp['conforming']} "
+                     f"{'version folders matching job.folder_regex' if seq else 'matching job.filename_regex'}) "
+                     f"from {inp['folder']}, pattern {inp['pattern']!r}")
         for n in inp["notices"]:
             lines.append(f"  {'NOTICE':7} {n['severity']} {n['file']}: {n['message']}")
     if s.get("job_id"):

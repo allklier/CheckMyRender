@@ -342,6 +342,33 @@ user's `~/.local/bin/cmr` and `~/Desktop/Tools/cmr` untouched, mtimes checked):
 | `mv` to `C/cmr`, installer `--root C/cmr` without `--yes`, stdin closed | "moved ... FRESH", own Miniforge not reused, a new one bootstrapped without a question, env rebuilt, link repaired, work/demo kept, 2 min 45 s; probe via the link as above; re-run 4 s "already installed" |
 | `--uninstall --yes --root C/cmr` | bin/ (with Miniforge) and link removed, demo/ + work/ kept |
 
+## Protected read-only roots `--protect` (D40; built 2026-11-30)
+- `--protect PATH` (repeatable; `--protect=PATH`), `--no-protect`. The list = remembered roots
+  (`<prefix>/protect.conf`) unless `--no-protect`, plus every `--protect` (made absolute with
+  `abspath`, duplicates dropped, order kept). A later `--protect` ADDS; `--no-protect --protect
+  X` replaces. Refused (exit 2, nothing changed): `/`, a path with a newline, a root that
+  contains `$HOME`, the prefix, the workspace or the work area (cmr writes there).
+- Preflight (step 1) when the list is not empty: Linux only (else exit 2), `bwrap` on PATH
+  (else exit 2 with the dnf hint), and a probe `bwrap --dev-bind / / --ro-bind BUNDLE BUNDLE --
+  /bin/sh -c :` must succeed (else exit 2: user namespaces). Then every root is listed; a missing
+  one is allowed ("not found now").
+- Step 7 writes `protect.conf` atomically (3 comment lines, then one path per line) next to the
+  launcher, or deletes it when the list is empty. install-state gets `protect=` (the roots
+  joined by `:`, informational; protect.conf is the record). Uninstall removes it with the prefix.
+- The launcher's sandbox block: src/cmr/CLAUDE.md "Protected read-only roots". It reads
+  protect.conf and `$CMR_PROTECT` on every start (sh `read` loop, no fork); the bwrap command
+  line is built with single-quoted words and `eval` (POSIX sh has no arrays), so roots with
+  spaces or quotes work.
+- Tests (12, fakes/bwrap records argv and runs the command unsandboxed; `FAKE_BWRAP_FAIL=1`):
+  conf + state + exact bwrap argv (resolved symlink root, missing root not bound, probe line),
+  remembered/added/replaced/cleared, dry run, refusals at install (no bwrap, bwrap fails,
+  Darwin, `/`, a root containing HOME or the prefix), launcher fail-closed (no bwrap, bwrap
+  fails, Darwin: exit 3, cmr never runs), `$CMR_PROTECT` adds (incl. a space; relative refused),
+  and a REAL bwrap test (skips without bwrap/userns): a write into a local temp root through the
+  launcher fails with "Read-only file system", also via a symlink alias; a write elsewhere works.
+  All installer tests pass on bash 5 and on bash 3.2.57 (the `bash:3.2` docker image's binary
+  run with its musl loader: `CMR_TEST_BASH=<wrapper>`).
+
 ## Tests (`tests/installer/test_installer.py`, 97)
 Run alone: `PYTHONPATH=src /usr/bin/python3 -m pytest -q tests/installer` (~80 s incl. the bundle
 build). Every run uses a temp HOME and a PATH of symlinked coreutils + fakes; the real conda/ffmpeg

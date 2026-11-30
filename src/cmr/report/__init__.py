@@ -124,6 +124,8 @@ def build_report(files: list[dict], profile_name: str, profile_shas: list[str], 
     if input_sel is not None:
         report["input"] = {k: input_sel[k] for k in ("folder", "pattern", "pick", "picked",
                                                      "version", "conforming", "notices")}
+        if input_sel.get("kind") == "sequence":     # version folders (D31 addendum)
+            report["input"].update(kind="sequence", sequence=input_sel["sequence"])
     if job_inputs is not None:
         report["inputs"] = {"given": job_inputs.given(), "used": used}
     if waivers is not None:
