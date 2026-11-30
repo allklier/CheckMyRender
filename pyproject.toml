@@ -29,3 +29,7 @@ version = {attr = "cmr.__version__"}
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+markers = [
+    "smoke: quick gate run after every edit (< 60 s for the whole tier)",
+    "slow: takes about 2 s or more",
+]

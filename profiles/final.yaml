@@ -87,3 +87,6 @@ waivers:
   video_max_bits: 10              # max dHash distance (of 64 bits) on any sampled frame
   audio_max_db: 2.0               # max per-frame peak/RMS difference (dB) on any sampled frame
   margin_frames: 5                # finding may extend this far outside the waived range
+  region_min_overlap: 0.5         # spatial waivers: share of a finding's bbox inside the waived region
+  region_pad_px: 8                # the waived region is grown by this many pixels on each side
+  region_max_rms: 3.0             # max zero-mean RMS change (8-bit codes) of a region fingerprint
