@@ -215,3 +215,30 @@ def test_category_region_waiver_covers_the_fringe(exr_shot, tmp_path):
                "--no-job", "--waivers", str(wfile), str(exr_shot / "final")])
     rep2 = json.loads((tmp_path / "b" / "rep" / "cmr_report_latest.json").read_text())
     assert rc == 0 and rep2["summary"]["counts"].get("WAIVED") == 1
+
+
+@needs_exr
+@pytest.mark.slow
+def test_all_comp_checks_run_end_to_end(exr_shot, tmp_path):
+    """Every comp.* check runs on a sequence without inputs (edge_sharpness SKIPPED: it needs
+    mattes) and with the matte input; findings always carry bbox + raster."""
+    checks = {c: {} for c in ("comp.dark_fringe", "comp.bright_fringe", "comp.spill",
+                              "comp.matte_chatter", "comp.matte_holes", "comp.edge_sharpness",
+                              "comp.grain_mismatch")}
+    (tmp_path / "a").mkdir()
+    rc, rep = run(tmp_path / "a", exr_shot / "final", checks)
+    fs = rep["files"][0]["findings"]
+    sev = {f["check_id"]: f["severity"] for f in fs}
+    assert set(sev) == set(checks) and sev["comp.edge_sharpness"] == "SKIPPED"
+    assert "ERROR" not in sev.values()
+    job = exr_shot / "job2.yaml"
+    job.write_text(yaml.safe_dump({"job_version": 1, "inputs": {"mattes": [
+        {"folder": "pre", "pattern": "sh_matte.####.exr", "channel": "A"}]}}))
+    (tmp_path / "b").mkdir()
+    rc, rep = run(tmp_path / "b", exr_shot / "final", checks, job=job)
+    fs = rep["files"][0]["findings"]
+    assert not [f for f in fs if f["severity"] in ("ERROR", "SKIPPED")]
+    for f in fs:
+        if f["severity"] == "WARN":
+            assert f["evidence"][0]["raster"] == [256, 256] and len(f["evidence"][0]["bbox"]) == 4
+    assert set(rep["inputs"]["used"]["mattes"]) == set(checks)

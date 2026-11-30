@@ -60,10 +60,12 @@ def run_variant(check, comp, use_matte, p):
     import cv2
     state = check.prepare(None, None, p)
     state.update(cuts=[], step=1)
+    items = ((i, fr, [comp.alpha[i]] if use_matte else []) for i, fr in enumerate(comp.frames))
+    allr = check.run_frames(items, state, p)
     regs, pos, neg = [], [], []
-    for i, fr in enumerate(comp.frames):
-        alphas = [comp.alpha[i]] if use_matte else []
-        r = check.frame_regions(i, fr, alphas, state, p)
+    for i in sorted({q.frame for q in allr} | (set(range(1, len(comp.frames) - 1)) if check.temporal
+                                                else set(range(len(comp.frames))))):
+        r = [q for q in allr if q.frame == i]
         t = comp.truth[i]
         td = cv2.dilate(t.astype(np.uint8), np.ones((5, 5), np.uint8)) > 0
         for q in r:

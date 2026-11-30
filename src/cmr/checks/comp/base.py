@@ -35,6 +35,7 @@ class CompCheck(AnalysisCheck):
     defaults: dict = {}                # threshold, budget, check-specific params
     link_pad = 24                      # px: region boxes this close in adjacent frames = one track
     what = ""                          # message noun, e.g. "dark fringe"
+    temporal = False                   # needs the previous and next frame (run_frames)
 
     # --- parameters / context ------------------------------------------------------------
     def settings(self, ctx) -> dict:
@@ -112,6 +113,30 @@ class CompCheck(AnalysisCheck):
     def frame_regions(self, i, rgb_linear, alphas, state, p) -> list:
         raise NotImplementedError
 
+    def run_frames(self, items, state, p) -> list:
+        """Regions of all frames. items = (file frame index, linear RGB, [alpha]) in order.
+        Spatial checks: every item. Temporal checks (`temporal = True`): items must be every
+        frame; the middle of each run of three consecutive frames of one shot is analysed when
+        its index is a multiple of the step (state["prev"] / state["next"] = the neighbours'
+        items); the first and last frame of a shot have no verdict."""
+        import bisect
+        out = []
+        if not self.temporal:
+            for i, lin, alphas in items:
+                out += self.frame_regions(i, lin, alphas, state, p)
+            return out
+        cuts, step, buf = sorted(state.get("cuts") or ()), state.get("step") or 1, []
+        for it in items:
+            buf = (buf + [it])[-3:]
+            if len(buf) < 3:
+                continue
+            (a, *_), (m, *_), (b, *_) = buf
+            if b - a != 2 or bisect.bisect_right(cuts, a) != bisect.bisect_right(cuts, b) or m % step:
+                continue
+            state["prev"], state["next"] = buf[0], buf[2]
+            out += self.frame_regions(m, buf[1][1], buf[1][2], state, p)
+        return out
+
     def group(self, region):
         """Regions of different groups (e.g. spill hues) are never linked into one track."""
         return None
@@ -137,11 +162,12 @@ class CompCheck(AnalysisCheck):
         step = frames.step(ctx)
         state = self.prepare(ctx, frames, p)
         state.update(cuts=cuts, step=step)
-        regions = []
-        for i, rgb in frames.iter(step=step):
-            lin = core.to_linear(rgb, transfer)
-            alphas = self.read_alphas(ctx, mattes, i, lin.shape[:2]) if mattes else []
-            regions += self.frame_regions(i, lin, alphas, state, p)
+
+        def gen():
+            for i, rgb in frames.iter(step=1 if self.temporal else step):
+                lin = core.to_linear(rgb, transfer)
+                yield i, lin, (self.read_alphas(ctx, mattes, i, lin.shape[:2]) if mattes else [])
+        regions = self.run_frames(gen(), state, p)
         groups = {}
         for r in regions:
             groups.setdefault(self.group(r), []).append(r)

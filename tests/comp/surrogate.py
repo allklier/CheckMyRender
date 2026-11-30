@@ -203,8 +203,7 @@ def make_comp(bg, fg, defect="clean", seed=0, n=None, soft_sigma=None, fg_gain=1
             truth = band if defect != "hard_edge" else cv2.dilate(
                 ((a > 0) & (a < 1)).astype(np.uint8), np.ones((3, 3), np.uint8)) > 0
         elif defect == "grain":
-            truth = (cv2.dilate(band.astype(np.uint8), np.ones((25, 25), np.uint8)) > 0) & \
-                (a > 0.5)
+            truth = a > 0.5                                     # the whole grainless element
         if defect == "sharpened":
             C = sharpen_display(C)
         frames.append(C.astype(np.float32))

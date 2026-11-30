@@ -132,6 +132,7 @@ class FringeCfg:
     z_cap: float = 10.0        # region strength saturates: a very clean deep line is no likelier
     bridge: int = 5            # fragments closer than this (px) form one region
     depth_slack: float = 0.06  # stops allowed above the physical depth limit (noise, sampling)
+    size_cap_px: int = 2048    # size term saturates (a 256 px tile of a 4-8 px wide line)
 
 
 def premult_depth_limit(q, sign):
@@ -199,7 +200,7 @@ def fringe_regions(frame: int, L, sign: int, cfg: FringeCfg, sigma=None, band_di
              "depth_p90": round(float(np.percentile(dd, 90)), 4), "px": npx,
              "clutter": round(clutter, 4), "limit_stops": round(float(np.median(lim)), 4),
              "overshoot_ratio": round(over_ratio, 3)}
-        raw = float(np.median(zz)) * np.sqrt(npx / cfg.min_px)
+        raw = float(np.median(zz)) * np.sqrt(min(npx, cfg.size_cap_px) / cfg.min_px)
         fac = {"clutter": round(1.0 / (1.0 + (max(0.0, clutter - cfg.clutter_ref) / cfg.clutter_ref) ** 2), 4),
                "overshoot": round(float(np.clip(1.0 - (over_ratio - cfg.overshoot_ratio / 2)
                                                 / cfg.overshoot_ratio, 0.05, 1.0)), 4)}
@@ -296,7 +297,18 @@ def fringe_frame(frame: int, rgb_linear, sign: int, cfg: FringeCfg, mcfg: ModelC
     dip, _ = fringe_regions(frame, L, sign, cfg, band_dist=dist)
     if not alphas:
         return dip
-    model = [r for a in alphas for r in model_regions(frame, rgb_linear, a, sign, mcfg)]
+    model = []
+    for a in alphas:
+        k, band = premult_k(rgb_linear, a, mcfg.sigma)
+        model += band_stat_regions(frame, k, band, sign, mcfg, "k")
+        for r in dip:          # the model on the region's own band pixels confirms or vetoes
+            on = band[r.ys, r.xs]
+            if r.factors.get("matte", 0) > 1.0 and on.sum() >= 10:
+                kmed = float(np.median(k[r.ys, r.xs][on]))
+                r.features["k_on_region"] = round(kmed, 3)
+                if sign * kmed < mcfg.k_min / 2:
+                    r.factors["matte"] = MODEL_VETO
+                    r.score = round(r.raw * float(np.prod(list(r.factors.values()))), 3)
     return merge_sources(dip, model)
 
 
@@ -351,6 +363,9 @@ class SpillCfg:
     clutter_win: int = 31
     clutter_ref: float = 0.15
     k_min: float = 0.08        # matte model: chroma residual a block needs (stops)
+    size_cap_px: int = 2048
+    pair_ratio: float = 0.5    # complementary ridge within 3 px vs this one: factor 1 below
+    #                            0.25, 0.05 above 0.75 (chromatic aberration, sharpening)
 
 
 def chroma(rgb_linear):
@@ -381,9 +396,13 @@ def spill_regions(frame: int, rgb_linear, cfg: SpillCfg, hues=("green", "blue", 
     for hue in hues:
         ch, sign = SPILL_HUES[hue]
         c = maps[ch]
-        th = c - cv2.morphologyEx(c, cv2.MORPH_OPEN, k) if sign > 0 else \
-            cv2.morphologyEx(c, cv2.MORPH_CLOSE, k) - c
+        wt = c - cv2.morphologyEx(c, cv2.MORPH_OPEN, k)
+        bt = cv2.morphologyEx(c, cv2.MORPH_CLOSE, k) - c
+        th, opp = (wt, bt) if sign > 0 else (bt, wt)
         ds = cv2.GaussianBlur(th, (0, 0), cfg.line_sigma)
+        # chromatic aberration and sharpening of a coloured edge put the complementary hue
+        # right next to it (green/magenta, blue/yellow); spill is one-sided
+        near_opp = cv2.dilate(cv2.GaussianBlur(opp, (0, 0), cfg.line_sigma), np.ones((7, 7), np.uint8))
         z = null_z(ds, L)
         ok = ds >= cfg.min_stops
         cand = hysteresis(ok & (z >= cfg.z_low), ok & (z >= cfg.z))
@@ -393,12 +412,16 @@ def spill_regions(frame: int, rgb_linear, cfg: SpillCfg, hues=("green", "blue", 
             zz = np.minimum(z[sl][sub], cfg.z_cap)
             clutter = float(dens[sl][sub].mean())
             edge = float(near_edge[sl][sub].mean())
-            f = {"hue": hue, "z_median": round(float(np.median(zz)), 3),
+            dsr = ds[sl][sub]
+            core_px = dsr >= np.percentile(dsr, 50)
+            pair = float(np.median(near_opp[sl][sub][core_px])) / max(float(np.median(dsr[core_px])), 1e-6)
+            f = {"hue": hue, "z_median": round(float(np.median(zz)), 3), "pair_ratio": round(pair, 3),
                  "shift_stops": round(float(np.median(th[sl][sub])), 4), "px": npx,
                  "clutter": round(clutter, 4), "edge_share": round(edge, 3)}
-            raw = float(np.median(zz)) * np.sqrt(npx / cfg.min_px)
+            raw = float(np.median(zz)) * np.sqrt(min(npx, cfg.size_cap_px) / cfg.min_px)
             fac = {"clutter": round(1.0 / (1.0 + (max(0.0, clutter - cfg.clutter_ref) / cfg.clutter_ref) ** 2), 4),
-                   "edge": round(min(1.0, edge / 0.6) ** 2, 4)}
+                   "edge": round(min(1.0, edge / 0.6) ** 2, 4),
+                   "pair": round(float(np.clip(1.0 - (pair - cfg.pair_ratio / 2) / cfg.pair_ratio, 0.05, 1.0)), 4)}
             if dist is not None:
                 md = float(np.median(dist[sl][sub]))
                 f["matte_dist_px"] = round(md, 2)
@@ -445,6 +468,7 @@ def spill_residual(rgb_linear, alpha, sigma=4.0):
 # --- context factors ----------------------------------------------------------------------
 MATTE_NEAR_PX, MATTE_FAR_PX = 3.0, 16.0
 MATTE_NEAR_GAIN, MATTE_FAR_GAIN = 2.0, 0.25
+MODEL_VETO = 0.5     # a picture region on the band where the premultiply model reads clean
 
 
 def matte_distance(alpha, lo: float = 0.02, hi: float = 0.98):
@@ -583,3 +607,365 @@ def write_red_matte(folder, tracks, frames_of, width, height, first_number: int,
         o.close()
         written.append(path)
     return written
+
+
+# --- temporal: motion-compensated residual (matte_chatter, matte_holes) ---------------------
+@dataclass
+class TemporalCfg:
+    flow_width: int = 960      # px: flow is computed on a box-reduced copy this wide
+    flow_preset: int = 2       # cv2.DISOPTICAL_FLOW_PRESET_MEDIUM
+    line_sigma: float = 1.2
+    z: float = 5.0
+    z_low: float = 2.5
+    min_px: int = 60
+    bridge: int = 5
+    z_cap: float = 10.0
+    size_cap_px: int = 2048
+    edge_stops_px: float = 0.08
+    consistency: float = 0.5   # neighbours must agree: |Wp - Wn| <= this x |residual|
+    clutter_win: int = 31
+    clutter_ref: float = 0.15
+
+
+def _to8(L, lo, hi):
+    return np.clip((L - lo) * (255.0 / max(hi - lo, 1e-6)), 0, 255).astype(np.uint8)
+
+
+def flow_to(L_from, L_to, cfg: TemporalCfg):
+    """Dense flow (px, full resolution) mapping each pixel of `L_from` to its place in `L_to`
+    (OpenCV DIS on 8-bit copies of the log luminance, box-reduced to `flow_width`, upsampled)."""
+    import cv2
+    H, W = L_from.shape
+    s = min(1.0, cfg.flow_width / W)
+    lo, hi = np.percentile(L_from[::8, ::8], [1, 99])
+    a, b = _to8(L_from, lo, hi), _to8(L_to, lo, hi)
+    if s < 1:
+        size = (int(round(W * s)), int(round(H * s)))
+        a = cv2.resize(a, size, interpolation=cv2.INTER_AREA)
+        b = cv2.resize(b, size, interpolation=cv2.INTER_AREA)
+    dis = cv2.DISOpticalFlow_create(cfg.flow_preset)
+    f = dis.calc(a, b, None)
+    if s < 1:
+        f = cv2.resize(f, (W, H), interpolation=cv2.INTER_LINEAR) / s
+    return f
+
+
+def warp(img, flow):
+    """img sampled at (x + flow_x, y + flow_y): brings the other frame onto this frame's grid."""
+    import cv2
+    H, W = flow.shape[:2]
+    gx, gy = np.meshgrid(np.arange(W, dtype=np.float32), np.arange(H, dtype=np.float32))
+    return cv2.remap(img, gx + flow[..., 0], gy + flow[..., 1], cv2.INTER_LINEAR,
+                     borderMode=cv2.BORDER_REPLICATE)
+
+
+def mid_flows(Lp, Ln, cfg):
+    """Flows from the MIDDLE frame to its neighbours without looking at the middle frame (a
+    defect in it cannot bend the flow): half of the prev -> next flow, both ways (linear motion
+    over two frames assumed)."""
+    f = flow_to(Lp, Ln, cfg)
+    return -0.5 * f, 0.5 * f
+
+
+def novelty(L, Wp, Wn):
+    """Temporal novelty of each pixel of L: distance to the NEARER of the two motion-compensated
+    neighbours (stops). An occlusion at a moving edge is seen in one neighbour (small); a
+    transient (hole, jittering edge) is in neither."""
+    return np.minimum(np.abs(L - Wp), np.abs(L - Wn))
+
+
+def _grad(L, sigma=1.0):
+    import cv2
+    g = cv2.GaussianBlur(L, (0, 0), sigma) if sigma > 0 else L
+    return np.hypot(cv2.Sobel(g, cv2.CV_32F, 1, 0, ksize=3), cv2.Sobel(g, cv2.CV_32F, 0, 1, ksize=3)) / 8.0
+
+
+def _regions_from(frame, cand, z, cfg, feats, factors, band_dist=None):
+    """Regions of a candidate mask with raw = median z (capped) x sqrt(min(px, cap) / min_px);
+    feats(sl, sub) -> dict, factors(sl, sub, f) -> dict."""
+    import cv2
+    dens = cv2.blur(cand.astype(np.float32), (cfg.clutter_win, cfg.clutter_win))
+    out = []
+    for (x, y, w, h), sub, npx in components(cand, cfg.min_px, cfg.bridge):
+        sl = (slice(y, y + h), slice(x, x + w))
+        zz = np.minimum(z[sl][sub], cfg.z_cap)
+        clutter = float(dens[sl][sub].mean())
+        f = {"z_median": round(float(np.median(zz)), 3), "px": npx, "clutter": round(clutter, 4)}
+        f.update(feats(sl, sub))
+        raw = float(np.median(zz)) * np.sqrt(min(npx, cfg.size_cap_px) / cfg.min_px)
+        fac = {"clutter": round(1.0 / (1.0 + (max(0.0, clutter - cfg.clutter_ref) / cfg.clutter_ref) ** 2), 4)}
+        fac.update(factors(sl, sub, f))
+        if band_dist is not None:
+            md = float(np.median(band_dist[sl][sub]))
+            f["matte_dist_px"] = round(md, 2)
+            fac["matte"] = round(matte_factor(md), 4)
+        ys, xs = np.nonzero(sub)
+        out.append(Region(frame, [int(x), int(y), int(w), int(h)], npx,
+                          round(raw * float(np.prod(list(fac.values()))), 3), round(raw, 3), f, fac,
+                          (ys + y).astype(np.int32), (xs + x).astype(np.int32)))
+    return out
+
+
+@dataclass
+class ChatterCfg(TemporalCfg):
+    edge_min: float = 0.1      # stops / px: edges whose position is measured
+    k_min: float = 0.35        # matte model: median edge displacement (px) a block needs
+    min_px: int = 80
+
+
+def chatter_regions(frame, prev, cur, nxt, cfg: ChatterCfg):
+    """Edges whose position in this frame is in neither motion-compensated neighbour: novelty
+    / local gradient = edge displacement (px), averaged along the edge, z against the frame's
+    edges. With mattes: the alpha's own displacement on the band (the matte is clean, so this is
+    the direct measure) + distance factor. prev/cur/nxt = (index, linear RGB, [alpha])."""
+    import cv2
+    Lp, L, Ln = stops(prev[1]), stops(cur[1]), stops(nxt[1])
+    alphas = cur[2]
+    extra = [(p_, c_, n_) for p_, c_, n_ in zip(prev[2], cur[2], nxt[2])] if alphas and \
+        len(prev[2]) == len(cur[2]) == len(nxt[2]) else []
+    fp, fn = mid_flows(Lp, Ln, cfg)
+    Wp, Wn = warp(Lp, fp), warp(Ln, fn)
+    g = _grad(L)
+    edge = g >= cfg.edge_min
+    nov = novelty(L, Wp, Wn)
+    sig = noise_sigma(L)
+    ew = np.maximum(cv2.GaussianBlur(edge.astype(np.float32), (0, 0), 2.0), 1e-3)
+
+    def along(x):      # average over the edge pixels around (2 px)
+        return cv2.GaussianBlur(np.where(edge, x, 0).astype(np.float32), (0, 0), 2.0) / ew
+    dsm = along(nov / np.maximum(g, cfg.edge_min))           # edge displacement, px
+    z = np.where(edge, along(nov / sig), 0).astype(np.float32)   # novelty in grain units
+    cand = hysteresis(edge & (z >= cfg.z_low), edge & (z >= cfg.z))
+    dist = band_distance(alphas)
+    out = _regions_from(frame, cand, z, cfg,
+                        lambda sl, sub: {"disp_px": round(float(np.median(dsm[sl][sub])), 3)},
+                        lambda sl, sub, f: {}, dist)
+    if extra:
+        model = []
+        for p_, c_, n_ in extra:
+            # the matte's own motion (prev -> next, middle frame unused): the final's flow mixes
+            # element and background motion on the very edge being measured
+            mp, mn = mid_flows(p_, n_, cfg)
+            ap, an = warp(p_, mp), warp(n_, mn)
+            ga = _grad(c_, 0.0)
+            band = (c_ > 0.1) & (c_ < 0.9) & (ga > 0.02)
+            da = np.where(band, novelty(c_, ap, an) / np.maximum(ga, 0.02), 0).astype(np.float32)
+            mc = ModelCfg(k_min=cfg.k_min, min_px=cfg.min_px)
+            model += band_stat_regions(frame, da, band, 1, mc, "alpha_disp_px")
+        out = merge_sources(out, model)
+    return out
+
+
+@dataclass
+class HolesCfg(TemporalCfg):
+    min_px: int = 60
+    clutter_win: int = 61      # a hole is a filled blob: only crowding around it counts
+    clutter_ref: float = 0.5
+    edge_min: float = 0.1
+    alpha_drop: float = 0.15   # matte model: alpha below both neighbours by this inside the element
+
+
+def holes_regions(frame, prev, cur, nxt, cfg: HolesCfg):
+    """Brief local changes inside a picture: pixels whose value is in neither motion-compensated
+    neighbour (novelty, z against the frame per luminance level) forming compact blobs away
+    from edges (edge share lowers the score). With mattes: the matte dropping below both warped
+    neighbours inside the element (a > 0.9 around), + distance factor (holes lie INSIDE, so the
+    factor is not applied: the model is the matte's contribution)."""
+    import cv2
+    Lp, L, Ln = stops(prev[1]), stops(cur[1]), stops(nxt[1])
+    fp, fn = mid_flows(Lp, Ln, cfg)
+    Wp, Wn = warp(Lp, fp), warp(Ln, fn)
+    nov = cv2.GaussianBlur(novelty(L, Wp, Wn), (0, 0), cfg.line_sigma)
+    z = (nov / noise_sigma(L)).astype(np.float32)
+    cand = hysteresis(z >= cfg.z_low, z >= cfg.z)
+    edge = _grad(L) >= cfg.edge_min
+
+    def feats(sl, sub):
+        hh, ww = sub.shape
+        return {"novelty_stops": round(float(np.median(nov[sl][sub])), 4),
+                "edge_share": round(float(edge[sl][sub].mean()), 3),
+                "fill": round(float(sub.sum()) / max(hh * ww, 1), 3)}
+
+    def factors(sl, sub, f):
+        return {"edge": round(float(np.clip(1.0 - (f["edge_share"] - 0.3) / 0.5, 0.1, 1.0)), 4),
+                "compact": round(float(np.clip(f["fill"] / 0.3, 0.2, 1.0)), 4)}
+    out = _regions_from(frame, cand, z, cfg, feats, factors)
+    alphas = cur[2]
+    if alphas and len(prev[2]) == len(alphas) == len(nxt[2]):
+        model = []
+        for p_, c_, n_ in zip(prev[2], alphas, nxt[2]):
+            ap, an = warp(p_, fp), warp(n_, fn)
+            inside = np.minimum(ap, an) > 0.9
+            drop = np.where(inside, np.minimum(ap, an) - c_, 0).astype(np.float32)
+            mc = ModelCfg(k_min=cfg.alpha_drop, min_px=cfg.min_px, block=16, min_band_px=8)
+            model += band_stat_regions(frame, drop, inside, 1, mc, "alpha_drop")
+        out = merge_sources(out, model)
+    return out
+
+
+# --- edge sharpness ------------------------------------------------------------------------
+@dataclass
+class SharpCfg:
+    edge_min: float = 0.12     # stops / px at the edge's steepest point
+    contrast_min: float = 0.5  # stops across the edge (15 px window)
+    contrast_win: int = 15
+    block: int = 64            # px: reference blocks (median edge width per block)
+    ref_blocks: int = 5        # reference = median over ref_blocks x ref_blocks blocks around
+    r_min: float = 0.8         # |log2(width / reference)| a pixel needs (x1.7)
+    r_seed: float = 1.2
+    min_px: int = 40
+    bridge: int = 7
+    z_cap: float = 10.0
+    size_cap_px: int = 1024
+    r_unit: float = 0.25       # score unit of |log2 ratio|
+    clutter_win: int = 31
+    clutter_ref: float = 0.5
+    k_min: float = 0.8         # matte model: |log2(matte width / picture reference)|
+
+
+def edge_width(L, cfg: SharpCfg):
+    """Per-pixel edge width sigma (px) of an erf-shaped step: contrast / (sqrt(2 pi) x peak
+    slope), on edge pixels (slope >= edge_min, contrast >= contrast_min, local slope maximum);
+    unsmoothed central differences (pre-smoothing would widen hard edges). Returns (width,
+    edge mask)."""
+    import cv2
+    gx = cv2.Sobel(L, cv2.CV_32F, 1, 0, ksize=1) / 2.0
+    gy = cv2.Sobel(L, cv2.CV_32F, 0, 1, ksize=1) / 2.0
+    g = np.hypot(gx, gy)
+    k = np.ones((cfg.contrast_win, cfg.contrast_win), np.uint8)
+    c = cv2.dilate(L, k) - cv2.erode(L, k)
+    peak = g >= cv2.dilate(g, np.ones((3, 3), np.uint8)) - 1e-6
+    edge = peak & (g >= cfg.edge_min) & (c >= cfg.contrast_min)
+    width = np.where(edge, c / (np.sqrt(2 * np.pi) * np.maximum(g, 1e-6)), 0).astype(np.float32)
+    return width, edge
+
+
+def width_reference(width, edge, cfg: SharpCfg, exclude=None):
+    """Local reference edge width: median per block, then the median of the block medians in a
+    ref_blocks x ref_blocks neighbourhood (blocks without edges ignored). `exclude` = pixels
+    not used as reference (e.g. the matte band). Returns a per-pixel map (0 = no reference)."""
+    import cv2
+    H, W = width.shape
+    b = cfg.block
+    nb_y, nb_x = (H + b - 1) // b, (W + b - 1) // b
+    med = np.full((nb_y, nb_x), np.nan, np.float32)
+    use = edge if exclude is None else edge & ~exclude
+    for by in range(nb_y):
+        for bx in range(nb_x):
+            v = width[by * b:(by + 1) * b, bx * b:(bx + 1) * b][use[by * b:(by + 1) * b, bx * b:(bx + 1) * b]]
+            if v.size >= 8:
+                med[by, bx] = np.median(v)
+    r = cfg.ref_blocks // 2
+    ref = np.zeros_like(med)
+    for by in range(nb_y):
+        for bx in range(nb_x):
+            v = med[max(0, by - r):by + r + 1, max(0, bx - r):bx + r + 1]
+            v = v[np.isfinite(v)]
+            ref[by, bx] = np.median(v) if v.size >= 3 else 0
+    return cv2.resize(ref, (nb_x * b, nb_y * b), interpolation=cv2.INTER_NEAREST)[:H, :W]
+
+
+def sharpness_regions(frame, rgb_linear, cfg: SharpCfg, alphas=None):
+    """Edges much harder (`hard`) or softer (`soft`) than the edges around them: log2 of the
+    edge width over the local reference; edge pixels beyond r_min grouped along the edge.
+    With mattes: the matte's own edge width on its band vs the picture's reference away from
+    the band (model) + distance factor."""
+    import cv2
+    L = stops(rgb_linear)
+    width, edge = edge_width(L, cfg)
+    dist = band_distance(alphas)
+    excl = dist <= 3 if dist is not None else None
+    ref = width_reference(width, edge, cfg, exclude=excl)
+    r = np.where(edge & (ref > 0), np.log2(np.maximum(width, 1e-3) / np.maximum(ref, 1e-3)), 0).astype(np.float32)
+    out = []
+    for kind, sgn in (("hard", -1), ("soft", 1)):
+        rr = sgn * r
+        cand = hysteresis(cv2.dilate((edge & (rr >= cfg.r_min)).astype(np.uint8), np.ones((3, 3), np.uint8)) > 0,
+                          edge & (rr >= cfg.r_seed))
+        z = rr / cfg.r_unit
+        zd = cv2.dilate(z, np.ones((3, 3), np.uint8))
+        regs = _regions_from(frame, cand & (zd > 0), zd, cfg,
+                             lambda sl, sub: {"width_px": round(float(np.median(width[sl][sub & edge[sl]])) if (sub & edge[sl]).any() else 0, 3),
+                                              "ref_px": round(float(np.median(ref[sl][sub])), 3)},
+                             lambda sl, sub, f: {}, dist)
+        for q in regs:
+            q.features["edge"] = kind
+        out += regs
+    if alphas:
+        model = []
+        for a in alphas:
+            ga = np.hypot(cv2.Sobel(a, cv2.CV_32F, 1, 0, ksize=1), cv2.Sobel(a, cv2.CV_32F, 0, 1, ksize=1)) / 2.0
+            band = (a > 0.3) & (a < 0.7) & (ga > 0.02) & (ref > 0)
+            wa = 1.0 / (np.sqrt(2 * np.pi) * np.maximum(ga, 1e-3))
+            ra = np.where(band, np.log2(wa / np.maximum(ref, 1e-3)), 0).astype(np.float32)
+            mc = ModelCfg(k_min=cfg.k_min, min_px=cfg.min_px)
+            for kind, sgn in (("hard", -1), ("soft", 1)):
+                for q in band_stat_regions(frame, ra, band, sgn, mc, "log2_width_ratio"):
+                    q.features["edge"] = kind
+                    model.append(q)
+        out = [q for kind in ("hard", "soft") for q in merge_sources(
+            [x for x in out if x.features["edge"] == kind], [m for m in model if m.features["edge"] == kind])]
+    return out
+
+
+# --- grain mismatch ------------------------------------------------------------------------
+@dataclass
+class GrainCfg:
+    hp_sigma: float = 1.0      # px: high-pass = L - Gaussian(L, hp_sigma) (grain band)
+    energy_sigma: float = 6.0  # px: local RMS window
+    r_min: float = 0.8         # log2(local energy / expected at this level) <= -r_min (x0.57)
+    r_seed: float = 1.2
+    r_unit: float = 0.2
+    min_px: int = 1500         # elements are large; tiny smooth spots are not this defect
+    bridge: int = 9
+    z_cap: float = 10.0
+    size_cap_px: int = 20000
+    clip_margin: float = 0.25  # stops: ignore the top of the frame's range (clipped, no grain)
+    clutter_win: int = 31
+    clutter_ref: float = 2.0   # off: regions are areas
+
+
+def grain_energy(L, cfg: GrainCfg):
+    """(log2 local grain RMS, log2 expected RMS for the pixel's level): the frame's median per
+    luminance level (16 quantile bins) is the expectation (most of a frame carries the
+    plate's grain)."""
+    import cv2
+    hp = L - cv2.GaussianBlur(L, (0, 0), cfg.hp_sigma)
+    e = np.log2(np.sqrt(cv2.GaussianBlur(hp * hp, (0, 0), cfg.energy_sigma)) + 1e-5)
+    Ls = cv2.GaussianBlur(L, (0, 0), cfg.energy_sigma)
+    bins = 16
+    edges = np.quantile(Ls[::4, ::4], np.linspace(0, 1, bins + 1)[1:-1])
+    idx = np.digitize(Ls, edges)
+    si, se = idx[::4, ::4].ravel(), e[::4, ::4].ravel()
+    exp = np.array([np.median(se[si == b]) if (si == b).any() else 0 for b in range(bins)], np.float32)
+    return e.astype(np.float32), exp[idx], Ls
+
+
+def grain_regions(frame, rgb_linear, cfg: GrainCfg, alphas=None):
+    """Areas with much less fine-scale noise than the frame has at that level (a grainless or
+    denoised element over grainy plates). Clipped highlights and the floor are excluded. With
+    mattes: x2 for a region inside an element (median distance to the band <= 40 px or inside
+    a > 0.5), x0.25 elsewhere. No inside/outside model: two plates' native grain differs
+    legitimately (measured: 0.6 false regions per clean frame)."""
+    import cv2
+    L = stops(rgb_linear)
+    e, exp, Ls = grain_energy(L, cfg)
+    r = e - exp
+    hi = np.percentile(Ls[::4, ::4], 99.5) - cfg.clip_margin
+    valid = (Ls < hi) & (Ls > np.log2(LOG_FLOOR) + 1.0)
+    d = -r
+    cand = hysteresis(valid & (d >= cfg.r_min), valid & (d >= cfg.r_seed))
+    z = d / cfg.r_unit
+    dist = band_distance(alphas)
+    out = _regions_from(frame, cand, z, cfg,
+                        lambda sl, sub: {"log2_energy_ratio": round(float(np.median(r[sl][sub])), 3)},
+                        lambda sl, sub, f: {}, None)
+    for q in out:
+        q.features["direction"] = "less"
+        if dist is not None:
+            md = float(np.median(dist[q.ys, q.xs]))
+            q.features["matte_dist_px"] = round(md, 2)
+            inside = md <= 40 or any(float(np.median(a[q.ys, q.xs])) > 0.5 for a in alphas)
+            q.factors["matte"] = MATTE_NEAR_GAIN if inside else MATTE_FAR_GAIN
+            q.score = round(q.raw * float(np.prod(list(q.factors.values()))), 3)
+    return out
