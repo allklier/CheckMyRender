@@ -262,3 +262,22 @@ clean folder exit 0, FILE argument wins + mismatch WARN text, no conforming file
 - tests/suite/run_suite.py runs each `cmr check` in its own session and kills the whole process
   group on timeout (SIGTERM, SIGKILL after 10 s), so no ffmpeg is left behind (unit test
   `test_run_group_timeout_kills_grandchildren`).
+
+## Comp edge detectors (D37) - tests/comp
+- `tests/comp/test_comp_*.py` (analysis tier: numpy + OpenCV; EXR/movie end to end also
+  OpenImageIO / akcommon; skipped cleanly without): smoke = invariant gates on small synthetic
+  comps (`tests/comp/synth.py`: textured grainy linear plates, soft disc matte): a clean
+  premultiplied over gives no region above the default threshold, each planted defect is found
+  on its truth mask; slow = `cmr check` end to end on a 4-frame EXR sequence (+ matte input,
+  red matte output, category region waiver) and on a ProRes movie.
+- Surrogate validation (numbers only, never in pytest): `tests/comp/surrogate.py` decodes
+  1920x1080 native-resolution crops of cleared stock (16 frames, scene-linear float16 .npy) into
+  a cache folder OUTSIDE the repo and builds comps in scene-linear (element = crop of another
+  plate under a moving soft blob matte with motion blur, CORRECT premultiplied over, planted
+  defects with truth masks: double_premult, missing_premult, spill, chatter, holes, hard_edge,
+  soft_edge, grain; plus `sharpened` clean). Stock locations from the environment:
+  `CMR_COMP_STOCK` (folder with the three stock movies named in `surrogate.PLATES`) and
+  `CMR_COMP_PLATE7` (the plate_7 EXR folder); the actual paths go in CLAUDE.local.md.
+  Run: `PYTHONNOUSERSITE=1 PYTHONPATH=src heavy <tier env>/bin/python tests/comp/validate.py
+  CACHE --check comp.dark_fringe [--frames 6] [--json OUT] [--threshold T]`; results in
+  src/cmr/checks/comp/CLAUDE.md.
