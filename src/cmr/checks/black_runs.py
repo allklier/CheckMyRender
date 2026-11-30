@@ -87,6 +87,7 @@ def classify(dark: list[int], share: dict[int, float], limit: int, min_fraction:
 @register
 class BlackRuns(Check):
     id = "video.black_runs"
+    media_kinds = ("file", "sequence")   # D5: also image sequences
     needs = frozenset({"probe"})
     requires_filters = ("format", "scale", "signalstats", "lutyuv")
     qualities = ("fast", "high")

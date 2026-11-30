@@ -6,6 +6,10 @@ case $1 in
     doctor) echo "ffmpeg: $(command -v ffmpeg)"
             if [ -n "${CMR_TESSERACT:-}" ]; then echo "tesseract (slate checks): $CMR_TESSERACT"
             else echo "tesseract (slate checks): NOT FOUND - fake"; fi
+            if ls "$(dirname "$0")/../conda-meta"/py-openimageio-*.json >/dev/null 2>&1 \
+                    && [ -z "${FAKE_ANALYSIS_BROKEN:-}" ]; then
+                echo "analysis tier: available (numpy fake, OpenImageIO fake)"
+            else echo "analysis tier: not installed; missing OpenImageIO: install the analysis tier"; fi
             echo "${FAKE_DOCTOR_OUT:-OK}"; exit "${FAKE_DOCTOR_RC:-0}";;
     check) out=""; while [ $# -gt 0 ]; do [ "$1" = -o ] && out=$2; shift; done
            mkdir -p "$out" && echo '{}' >"$out/cmr_report_latest.json"; exit 2;;

@@ -70,10 +70,12 @@ def build_report(files: list[dict], profile_name: str, profile_shas: list[str], 
                  max_findings: int = 0, check_limits: dict | None = None,
                  job: dict | None = None, mode: str | None = None,
                  quality: str = "profile", job_id: str | None = None,
-                 input_sel: dict | None = None) -> dict:
+                 input_sel: dict | None = None, job_inputs=None) -> dict:
     """`max_findings` (0 = unlimited, the default for library callers) and `check_limits`
     {check_id: N} shape the listed findings (cap_findings); worst, exit code and counts
-    always come from ALL findings. File and run verdicts: SKIPPED alone counts as PASS
+    always come from ALL findings. `job_inputs`: inputs.JobInputs of the job (D38, 1.6:
+    top-level `inputs` {given, used}; used = input -> check ids that ran with it, from the
+    files' `inputs_used`). File and run verdicts: SKIPPED alone counts as PASS
     (model.file_verdict). `mode`/`quality`: run mode (D26) and `cmr check --quality`
     ("profile" = not given), recorded in the summary (1.3). `job_id`: job.yaml `job.id` (D31,
     summary 1.4; None without one). `input_sel`: config.pick_input() result when job.yaml
@@ -86,8 +88,12 @@ def build_report(files: list[dict], profile_name: str, profile_shas: list[str], 
     counts = Counter("WAIVED" if fd.waiver_ref else fd.severity.name
                      for f in files for fd in f["findings"])
     limits = check_limits or {}
-    out_files = []
+    out_files, used = [], {}
     for f, verdict in zip(files, verdicts):
+        f = dict(f)
+        for name, cids in (f.pop("inputs_used", None) or {}).items():
+            used.setdefault(name, [])
+            used[name] += [c for c in cids if c not in used[name]]
         if verdict.name != f["worst"]:
             LOG.info("file verdict PASS: its only results besides PASS are SKIPPED")
         listed, sup, wcat = cap_findings(f["findings"], lambda c: limits.get(c, max_findings))
@@ -118,6 +124,8 @@ def build_report(files: list[dict], profile_name: str, profile_shas: list[str], 
     if input_sel is not None:
         report["input"] = {k: input_sel[k] for k in ("folder", "pattern", "pick", "picked",
                                                      "version", "conforming", "notices")}
+    if job_inputs is not None:
+        report["inputs"] = {"given": job_inputs.given(), "used": used}
     if waivers is not None:
         report["waivers"] = waivers
     # round-trip through JSON so Fractions etc. become strings, then validate

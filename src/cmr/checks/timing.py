@@ -15,6 +15,7 @@ from ..schemas import OPT_OBJ, check_params
 @register
 class ProgramFrameCount(Check):
     id = "timing.frame_count"
+    media_kinds = ("file", "sequence")   # D5: also image sequences
     params_schema = check_params(timing=OPT_OBJ, tolerance_frames={"type": "integer", "minimum": 0})
 
     def evaluate(self, ctx, candidates):
@@ -41,6 +42,7 @@ class Layout(Check):
     """Head/tail layout positions: layout must fit in the file, and the first program
     frame must land on program_start_timecode."""
     id = "timing.layout"
+    media_kinds = ("file", "sequence")   # D5: also image sequences
     params_schema = check_params(timing=OPT_OBJ)
 
     def evaluate(self, ctx, candidates):
@@ -78,6 +80,7 @@ class TimecodeStart(Check):
     Source (media.timecode_source): a stream `timecode` tag (MOV tmcd/video), else the
     format tag (MXF material package)."""
     id = "timing.timecode_start"
+    media_kinds = ("file", "sequence")   # D5: also image sequences
     params_schema = check_params(timing=OPT_OBJ)
 
     def evaluate(self, ctx, candidates):

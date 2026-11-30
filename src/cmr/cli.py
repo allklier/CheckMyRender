@@ -42,10 +42,11 @@ from pathlib import Path
 
 import yaml
 
-from . import __version__, engine, log, runmode, waivers
+from . import __version__, analysis, engine, log, runmode, waivers
 from .config import (JOB_FILE, ConfigError, MissingSpecKey, build_spec, find_job, is_disabled,
                      job_settings, list_profiles, load_profile_raw, pick_input, resolve_profile)
-from .media import ProbeError, probe
+from .inputs import JobInputs
+from .media import ProbeError, open_media
 from .model import EXIT_ERROR, EXIT_PASS, Severity
 from .report import build_report, to_json
 from .report.console import render, scope as render_scope
@@ -255,8 +256,13 @@ def cmd_check(a) -> int:
              else "engine default", log.limits())
     if filters is None:
         filters = engine.available_filters(a.ffmpeg)
+    jinputs = JobInputs.from_settings(js["inputs"]) if js else None   # D38
+    if jinputs:
+        LOG.info("job inputs: edit %s, offline %s, %d matte sequence(s)",
+                 jinputs.edit and log.redact("path", jinputs.edit),
+                 jinputs.offline and log.redact("path", jinputs.offline["file"]), len(jinputs.mattes))
     results = [engine.run_file(Path(f), spec, profile, a.ffmpeg, a.ffprobe, filters,
-                               threads) for f in a.files]
+                               threads, jinputs) for f in a.files]
     wsum = None
     if wlist is not None:   # after the main pass: decode only the waived ranges (D17)
         with log.phase(LOG, "waivers"):
@@ -283,7 +289,8 @@ def cmd_check(a) -> int:
         report = build_report(results, profile["name"], shas, str(a.spec), spec_sha,
                               engine.ffmpeg_version(a.ffmpeg), a.fail_on, wsum, cap, limits,
                               job=inputs.get("job"), mode=a.mode,
-                              quality=a.quality or "profile", job_id=job_id, input_sel=sel)
+                              quality=a.quality or "profile", job_id=job_id, input_sel=sel,
+                              job_inputs=jinputs)
     sys.stdout.write(render(report, a.verbose))
     if a.report == "json":
         out = Path(a.output or ".")
@@ -404,7 +411,7 @@ def cmd_waive(a) -> int:
         return EXIT_ERROR
     try:
         rep = json.loads(Path(a.report).read_text())
-        if rep.get("schema_version") not in ("1.0", "1.1", "1.2", "1.3", "1.4", "1.5"):
+        if rep.get("schema_version") not in ("1.0", "1.1", "1.2", "1.3", "1.4", "1.5", "1.6"):
             raise ValueError(f"unsupported report schema_version {rep.get('schema_version')!r}")
         expires = waivers.parse_date(a.expires)
         rjob = rep["summary"].get("job_id")
@@ -477,7 +484,7 @@ def cmd_probe(a) -> int:
     rc = EXIT_PASS
     for f in a.files:
         try:
-            print(json.dumps(probe(Path(f), a.ffprobe).to_dict(), indent=2))
+            print(json.dumps(open_media(f, a.ffprobe).to_dict(), indent=2))
         except (OSError, ProbeError) as e:
             print(f"error: {e}", file=sys.stderr)
             rc = EXIT_ERROR
@@ -537,6 +544,13 @@ def cmd_doctor(a) -> int:
         print(f"tesseract (slate checks): {ocr.resolve_bin(ocr.tesseract_bin({}))}")
     except ocr.OCRUnavailable as e:
         print(f"tesseract (slate checks): NOT FOUND - {e}")
+    tier = analysis.tier_status()   # D39: optional, never a doctor problem
+    have = {m: v for m, v in tier.items() if v}
+    print("analysis tier: " + ("available" if all(tier.values()) else
+                               "partly installed" if have else "not installed") +
+          (f" ({', '.join(f'{m} {v}' for m, v in have.items())})" if have else "") +
+          (f"; missing {', '.join(m for m, v in tier.items() if not v)}: "
+           f"{analysis.INSTALL_HINT}" if not all(tier.values()) else ""))
     engine.load_checks()
     filters = engine.available_filters(a.ffmpeg) if shutil.which(a.ffmpeg) else set()
     for cid, chk in sorted(engine.REGISTRY.items()):

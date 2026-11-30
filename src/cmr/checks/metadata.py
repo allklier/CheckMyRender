@@ -90,6 +90,7 @@ class VideoCodec(Check):
 @register
 class VideoResolution(Check):
     id = "video.resolution"
+    media_kinds = ("file", "sequence")   # D5: also image sequences
     params_schema = check_params(width=OPT_INT, height=OPT_INT,
                                  pixel_aspect={"type": ["number", "string", "null"]},
                                  aspect_ratio={"type": ["number", "string", "null"]})
@@ -120,6 +121,7 @@ class VideoPixelFormat(Check):
 @register
 class VideoFps(Check):
     id = "video.fps"
+    media_kinds = ("file", "sequence")   # D5: also image sequences
     params_schema = check_params(["expect"], expect={"type": ["string", "integer"]})
 
     """Exact rational match passes. NTSC-equivalent rates (timecode.fps_equivalent: same nominal
@@ -130,7 +132,13 @@ class VideoFps(Check):
         v = _v0(ctx)
         exp = parse_fps(ctx.params["expect"])
         out = []
-        for label, act in (("frame rate (r_frame_rate)", v["fps"]), ("average frame rate", v["avg_fps"])):
+        rates = (("frame rate (r_frame_rate)", v["fps"]), ("average frame rate", v["avg_fps"]))
+        if getattr(ctx.media, "kind", "file") == "sequence":    # D5: one rate, from the EXR framesPerSecond attribute
+            if v["fps"] is None:
+                raise Skip("the sequence states no frame rate (no EXR framesPerSecond "
+                           "attribute); the timeline uses the spec's video.fps")
+            rates = (("frame rate (EXR framesPerSecond)", v["fps"]),)
+        for label, act in rates:
             if act == exp:
                 continue
             if act is not None and fps_equivalent(act, exp):

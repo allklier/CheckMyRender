@@ -215,6 +215,26 @@ tags on a picture-only spec with final/review/release-based profiles),
 --job` picks v04 and lists the two non-conforming names (exit 1), a conforming v05 takes over,
 clean folder exit 0, FILE argument wins + mismatch WARN text, no conforming file exit 3).
 
+## Sequences, analysis tier, job inputs (D5, D39, D38) - tests
+- `tests/unit/test_sequence.py` (no decode): EXR header reader on header-only files from
+  `tests/unit/exr_bytes.py` (fields, BCD timecode, bad magic, cut short, long header) and on an
+  ffmpeg-written file; argument forms; scan (gaps, AppleDouble ignored, unpadded, mixed padding,
+  duplicates, several sequences); header issues; identity; sequence.frames/headers checks.
+- `tests/test_sequence_media.py` (ffmpeg EXR, ~3 s): all argument forms PASS, the gap case keeps
+  black-run frames 20-35 across missing 1005-1006 (frame links), header differences, a movie run
+  leaves sequence.* out, `cmr probe` on a pattern.
+- `tests/unit/test_job_inputs.py`: inputs schema strictness, path existence, defaults, matte pairing,
+  EDL cuts (needs akcommon, else skipped).
+- `tests/test_analysis_media.py`: requirement SKIPs (always run, no tier needed), doctor line; with
+  the tier (numpy + OpenImageIO / akcommon; skipped cleanly without): EXR values as stored, gaps,
+  data window placement, movie read(i) == iter, fast step 5, image.nonfinite, a matte input reaching
+  a check + report 1.6 `inputs.used`.
+- Tier env for tests: a conda env with python 3.12, pyyaml, jsonschema, pytest, ffmpeg 7.1.1,
+  py-openimageio, py-opencv, pytorch cpu + the akcommon wheel; run with `PYTHONNOUSERSITE=1
+  PYTHONPATH=src <env>/bin/python -m pytest` (a user site numpy otherwise leaks in). Put
+  `<env>/bin` first on PATH to test on ffmpeg 7.1.1. Results 2026-11-30: with tier 44 passed
+  (7.1.1); system python 3.12 (no tier) 2 passed / 4 skipped for test_analysis_media.
+
 ## macOS (D32) and other ffmpeg builds - tests
 - Run on the Mac: see src/cmr/CLAUDE.md "macOS" (env python, `CMR_TESSERACT`, `CMR_TEST_MEDIA`;
   `CMR_TEST_BASH=/bin/bash` runs tests/installer with the real bash 3.2 and BSD tools; the toolbox

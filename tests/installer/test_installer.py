@@ -41,9 +41,15 @@ def write_sums(bundle: Path) -> None:
         "".join(f"{sha256(p)}  {p.relative_to(bundle)}\n" for p in files))
 
 
-def make_bundle(dst: Path, version: str = "0.0.1") -> Path:
-    """A bundle like build_bundle.sh makes, with a stand-in wheel (the fake pip ignores it)."""
+def make_bundle(dst: Path, version: str = "0.0.1", akcommon: bool = True) -> Path:
+    """A bundle like build_bundle.sh makes, with a stand-in wheel (the fake pip ignores it) and a
+    stand-in akcommon wheel in vendor/ with its pin (analysis tier, D39)."""
     (dst / "wheels").mkdir(parents=True)
+    if akcommon:
+        (dst / "vendor").mkdir()
+        w = dst / "vendor" / "akcommon-0.1.1-py3-none-any.whl"
+        w.write_bytes(b"akcommon stand-in")
+        (dst / "vendor" / "akcommon.pin").write_text(f"version=0.1.1\ntag=v0.1.1\nsha256={sha256(w)}\n")
     shutil.copy(INST / "install.sh", dst / "install.sh")
     shutil.copy(INST / "environment.yml", dst / "environment.yml")
     (dst / "VERSION").write_text(version + "\n")
@@ -1242,8 +1248,11 @@ def built(tmp_path_factory):
         pytest.skip(f"{SYS_PY} lacks setuptools/wheel/PyYAML/jsonschema (wheel build needs no network)")
     out_dir = tmp_path_factory.mktemp("dist")
     before = {p.name for p in ROOT.iterdir()}
-    p = subprocess.run([BASH, str(INST / "build_bundle.sh"), "-o", str(out_dir), "--python", SYS_PY],
-                       capture_output=True, text=True, timeout=300)
+    # the akcommon wheel (D39) is built from a checkout of its repo: AKCOMMON_REPO when set
+    ak = ["--akcommon-repo", os.environ["AKCOMMON_REPO"]] if os.environ.get("AKCOMMON_REPO") \
+        else ["--no-akcommon"]
+    p = subprocess.run([BASH, str(INST / "build_bundle.sh"), "-o", str(out_dir), "--python", SYS_PY,
+                        *ak], capture_output=True, text=True, timeout=300)
     assert p.returncode == 0, p.stdout + p.stderr
     assert {p.name for p in ROOT.iterdir()} == before            # no build/ dist/ in the repo
     tars = list(out_dir.glob("cmr-*-bundle.tar.gz"))
@@ -1372,3 +1381,97 @@ def test_macos_launcher_sets_tmpdir_when_unset(rig):
             (tools / t.name).symlink_to(os.readlink(t))
     subprocess.run(["/bin/sh", str(rig.launcher), "doctor"], env={**env, "PATH": str(tools)}, capture_output=True)
     assert "TMPDIR=unset" in rig.calls_text()
+
+
+# --- analysis tier (D39): --with-analysis ---------------------------------------------------------
+def conda_specs(rig) -> list[str]:
+    return [l for l in rig.calls_text().splitlines() if l.startswith("conda create") or
+            l.startswith("conda install")]
+
+
+def test_with_analysis_installs_and_is_remembered(rig):
+    p = rig.run("--yes", "--with-analysis", "--analysis-torch", "cpu")
+    assert p.returncode == 0, out(p)
+    create = conda_specs(rig)[0]
+    for spec in ("py-openimageio", "py-opencv", "pytorch=*=cpu*"):
+        assert f" {spec}" in create, create
+    assert create.count(" numpy") == 1                       # demo + analysis: listed once
+    assert re.search(r"-m pip install --no-deps --no-index --force-reinstall \S+/vendor/akcommon-0\.1\.1-py3-none-any\.whl",
+                     rig.calls_text())
+    assert "Analysis tier ok" in p.stdout and "PyTorch cpu" in p.stdout
+    state = (rig.prefix / "install-state").read_text()
+    assert "analysis=1\n" in state and "analysis_torch=cpu\n" in state
+    rig.reset_calls()                                        # a re-run keeps the choice
+    p = rig.run("--yes")
+    assert p.returncode == 0, out(p)
+    assert not conda_specs(rig) and "analysis=1\n" in (rig.prefix / "install-state").read_text()
+    assert "Analysis tier ok" in p.stdout
+    p = rig.run("--yes", "--no-analysis")                     # forgets it; packages stay
+    assert p.returncode == 0 and "analysis=0\n" in (rig.prefix / "install-state").read_text()
+    assert "Analysis tier not installed" in p.stdout
+
+
+def test_analysis_added_later_and_default_off(rig):
+    p = rig.run("--yes")
+    assert p.returncode == 0, out(p)
+    assert "py-openimageio" not in rig.calls_text() and "akcommon" not in rig.calls_text()
+    assert "analysis=0\n" in (rig.prefix / "install-state").read_text()
+    rig.reset_calls()
+    p = rig.run("--yes", "--with-analysis", "--analysis-torch", "cpu", FAKE_DF_AVAIL_KB=1024 * 1024)
+    assert p.returncode == 1 and "about 3072 MB needed" in p.stderr      # update 512 + analysis 2560
+    p = rig.run("--yes", "--with-analysis", "--analysis-torch", "cpu")
+    assert p.returncode == 0, out(p)
+    assert re.search(r"^conda install .* py-openimageio py-opencv pytorch=\*=cpu\*$", rig.calls_text(), re.M)
+
+
+def test_analysis_torch_auto_and_bad_value(rig, tmp_path):
+    gpu = tmp_path / "gpu"
+    gpu.mkdir()
+    (gpu / "nvidia-smi").write_text("#!/bin/sh\nexit 0\n")
+    (gpu / "nvidia-smi").chmod(0o755)
+    p = rig.run("--yes", "--with-analysis", extra_path=[str(gpu)])
+    assert p.returncode == 1 and "about 12800 MB needed" in p.stderr       # CUDA torch is big
+    assert "--analysis-torch cpu" in p.stderr
+    p = rig.run("--yes", "--with-analysis", extra_path=[str(gpu)], FAKE_DF_AVAIL_KB=20 << 20)
+    assert p.returncode == 0, out(p)
+    assert " pytorch=*=cuda*" in conda_specs(rig)[0] and "PyTorch cuda" in p.stdout
+    p = rig.run("--yes", "--with-analysis", "--analysis-torch", "rocm")
+    assert p.returncode == 2 and "must be cpu or cuda" in p.stderr
+
+
+def test_analysis_needs_a_pinned_vendor_wheel(tmp_path):
+    r = Rig(tmp_path, bundle=make_bundle(tmp_path / "b", akcommon=False))
+    p = r.run("--yes", "--with-analysis")
+    assert p.returncode == 1 and "no akcommon wheel" in p.stderr
+    b2 = make_bundle(tmp_path / "b2")
+    (b2 / "vendor" / "akcommon-0.1.1-py3-none-any.whl").write_bytes(b"changed")
+    write_sums(b2)                                           # sums fine, pin not
+    (tmp_path / "r2").mkdir()
+    p = Rig(tmp_path / "r2", bundle=b2).run("--yes", "--with-analysis")
+    assert p.returncode == 1 and "does not match vendor/akcommon.pin" in p.stderr
+
+
+def test_analysis_doctor_failure_stops(rig):
+    p = rig.run("--yes", "--with-analysis", "--analysis-torch", "cpu", FAKE_ANALYSIS_BROKEN=1)
+    assert p.returncode == 1 and "analysis tier does not import" in p.stderr
+
+
+def test_build_rejects_unpinned_akcommon_wheel(tmp_path):
+    if not _can_build():
+        pytest.skip(f"{SYS_PY} cannot build wheels")
+    w = tmp_path / "akcommon-0.1.1-py3-none-any.whl"
+    w.write_bytes(b"not the pinned build")
+    p = subprocess.run([BASH, str(INST / "build_bundle.sh"), "-o", str(tmp_path / "o"), "--python",
+                        SYS_PY, "--akcommon-wheel", str(w)], capture_output=True, text=True,
+                       timeout=300)
+    assert p.returncode == 1 and "sha256 differs from installer/akcommon.pin" in p.stderr
+
+
+def test_built_bundle_vendors_pinned_akcommon(built):
+    _, top = built
+    if not (top / "vendor").exists():
+        pytest.skip("bundle built with --no-akcommon (set AKCOMMON_REPO to an akcommon checkout)")
+    pin = dict(l.split("=", 1) for l in (top / "vendor/akcommon.pin").read_text().splitlines()
+               if "=" in l and not l.startswith("#"))
+    w = top / "vendor" / f"akcommon-{pin['version']}-py3-none-any.whl"
+    assert sha256(w) == pin["sha256"]

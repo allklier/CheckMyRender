@@ -15,6 +15,7 @@ _SEV = {"type": "string", "enum": ["pass", "info", "warn", "fail"]}
 @register
 class Blanking(Check):
     id = detector.CHECK_ID
+    media_kinds = ("file", "sequence")   # D5: also image sequences
     needs = frozenset({"probe"})
     qualities = ("fast", "high")      # fast: every fast_frame_step-th frame only
     requires_filters = ("split", "crop", "format", "shuffleplanes", "lut2", "signalstats",

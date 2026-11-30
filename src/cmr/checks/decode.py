@@ -13,6 +13,7 @@ class DecodeErrors(Check):
     id = "decode.errors"
     params_schema = check_params(max_lines={"type": "integer", "minimum": 0})
     needs = frozenset({"probe", "decode"})
+    media_kinds = ("file", "sequence")   # D5: also image sequences
 
     def evaluate(self, ctx, candidates):
         pi, tl, out = ctx.passinfo, ctx.timeline, []
@@ -24,7 +25,13 @@ class DecodeErrors(Check):
             out.append(ctx.finding(
                 f"{len(pi.stderr)} decoder error line(s), ffmpeg exit {pi.returncode} "
                 "(ffmpeg does not report the frame)", evidence=[{"stderr": pi.stderr[:max_lines]}]))
-        if tl.file_frames is not None and pi.decoded_frames != tl.file_frames:
+        seq = getattr(ctx.media, "sequence", None)
+        if seq is not None:    # D5: the frames that exist (gaps are sequence.frames' finding)
+            if pi.decoded_frames != len(seq.frames):
+                out.append(ctx.finding(f"decoded {pi.decoded_frames or 0} frames of "
+                                       f"{len(seq.frames)} in the sequence",
+                                       expected=len(seq.frames), actual=pi.decoded_frames or 0))
+        elif tl.file_frames is not None and pi.decoded_frames != tl.file_frames:
             n = pi.decoded_frames or 0
             first = min(n, tl.file_frames - 1)
             out.append(ctx.finding(f"decoded {n} frames, container says {tl.file_frames}",

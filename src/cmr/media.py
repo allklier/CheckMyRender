@@ -31,7 +31,13 @@ MXF (ffmpeg 6.1.1 mxf muxer output and two real masters, Avid and Premiere):
   `vanc.read_436m` (first packets only) into raw['vanc_436m'].
 - `yuvj*` pixel formats (H.264/MJPEG full range) map to the base format + range 'pc'
   (`pixel_format_raw` keeps the ffprobe name), so the problem is reported once, as range.
-Sequences (EXR/DPX) are post-v1: only kind='file' exists.
+Sequences (D5, EXR): kind='sequence' (cmr.sequence); ffprobe of the FIRST frame file gives
+the stream fields; frame count, fps and timecode come from the sequence and its EXR headers.
+Verified on ffmpeg 6.1.1: ffprobe of one .exr reports r_frame_rate 25/1 whatever the file's
+framesPerSecond attribute says (image2 default), pix_fmt gbrpf32le/gbrapf32le for half and
+float files (the decoder's output, not the stored pixel type), color_transfer 'linear', and no
+timecode tag even when the EXR has a timeCode attribute. Those values are therefore taken from
+the header (cmr.exr), not from ffprobe.
 """
 from __future__ import annotations
 
@@ -43,6 +49,7 @@ from fractions import Fraction
 from pathlib import Path
 
 from . import log
+from . import sequence as seq_mod
 from . import vanc as vanc_mod
 from .textnorm import nfc
 from .timecode import parse_fps, TimecodeError
@@ -168,7 +175,7 @@ def disk_name(path: Path) -> str:
 @dataclass
 class MediaInfo:
     path: Path
-    kind: str                       # 'file' (sequences: post-v1)
+    kind: str                       # 'file' | 'sequence' (D5)
     raw: dict                       # ffprobe JSON, untouched
     container: str
     video: list[dict] = field(default_factory=list)   # mapped, one per video stream
@@ -178,6 +185,7 @@ class MediaInfo:
     timecode: str | None = None     # first embedded start timecode found
     timecode_source: str | None = None   # 'stream <index>' (tag on a stream) | 'format' (MXF)
     mxf_op: str | None = None       # MXF operational pattern ('OP1a'...), None if not MXF/unknown
+    sequence: "seq_mod.SequenceInfo | None" = None   # kind 'sequence' only
 
     @property
     def name(self) -> str:
@@ -204,7 +212,8 @@ class MediaInfo:
         return conv({"path": str(self.path), "kind": self.kind, "container": self.container,
                      "timecode": self.timecode, "timecode_source": self.timecode_source,
                      "mxf_op": self.mxf_op, "video": self.video, "audio": self.audio,
-                     "subtitles": self.subtitles, "data": self.data})
+                     "subtitles": self.subtitles, "data": self.data,
+                     **({"sequence": self.sequence.summary()} if self.sequence else {})})
 
 
 PROBE_TIMEOUT = 60
@@ -321,3 +330,67 @@ def from_probe(path: Path, raw: dict) -> MediaInfo:
 def probe(path: Path, ffprobe_bin: str = "ffprobe") -> MediaInfo:
     """Exactly one ffprobe call per file."""
     return from_probe(path, ffprobe(path, ffprobe_bin))
+
+
+def probe_sequence(seq: "seq_mod.SequenceInfo", ffprobe_bin: str = "ffprobe") -> MediaInfo:
+    """MediaInfo of an image sequence (D5): stream fields from ffprobe of the first frame;
+    nb_frames = first..last (gaps included), fps = the first frame's framesPerSecond
+    attribute (None when absent: the timeline then takes the spec's video.fps), timecode =
+    its timeCode attribute. `path` is the display pattern (`DIR/shot.####.exr`)."""
+    raw = ffprobe(seq.path(seq.first), ffprobe_bin)
+    mi = from_probe(seq.folder / seq.display, raw)
+    mi.kind, mi.container, mi.sequence = "sequence", "image_sequence", seq
+    h = seq.headers.get(seq.first) or {}
+    if mi.video:
+        v = mi.video[0]
+        v["fps"] = v["avg_fps"] = h.get("fps")
+        v["nb_frames"], v["duration"] = seq.length, None
+        v["scan"], v["field_order"] = "progressive", "progressive"
+        if h.get("width"):     # display window (ffprobe reports the data window size)
+            v["width"], v["height"] = h["width"], h["height"]
+        v["pixel_types"], v["channels"] = h.get("pixel_types"), [c["name"] for c in h.get("channels", [])]
+        v["compression"] = h.get("compression")
+    mi.timecode, mi.timecode_source = (h.get("timecode"), "exr timeCode") if h.get("timecode") else (None, None)
+    return mi
+
+
+def open_media(path, ffprobe_bin: str = "ffprobe") -> MediaInfo:
+    """A movie file or an image sequence (any form cmr.sequence.parse_arg accepts)."""
+    if seq_mod.is_sequence_arg(path):
+        try:
+            return probe_sequence(seq_mod.open_sequence(path), ffprobe_bin)
+        except seq_mod.SequenceError as e:
+            raise ProbeError(str(e)) from None
+    return probe(Path(path), ffprobe_bin)
+
+
+# EXR holds scene-linear float; the main-pass chains measure 8/10-bit video codes (thresholds
+# such as black <= Y 20 were calibrated on video). The EXR decoder's `apply_trc` option
+# (`ffmpeg -h decoder=exr`: bt709, linear, iec61966_2_1, ...; ffmpeg 6.1.1) encodes the
+# linear values with the BT.709 curve before the chains see them: linear 0.02 measures Y 36
+# with it, 20 without (verified, ffmpeg 6.1.1). No gamut conversion (ACEScg stays AP1).
+SEQUENCE_TRC = "bt709"
+
+
+def ffmpeg_input(media: MediaInfo, fps, tmp: Path | None = None) -> tuple[list[str], list[int] | None]:
+    """ffmpeg input arguments for the main pass and the frame map. Files: `-i PATH`, None.
+    Sequences: the image2 demuxer (`-framerate FPS -start_number FIRST -i PATTERN`, options
+    from `ffmpeg -h demuxer=image2`) when the numbering has no gaps and one padding; image2
+    stops at the first missing number (verified, 6.1.1), so a sequence with gaps, duplicate
+    numbers or mixed padding is read through numbered symlinks in `tmp` (`f%08d.exr`, 0..N-1)
+    and the returned frame map turns pass frame k into file frame map[k]."""
+    if media.kind != "sequence":
+        return ["-i", str(media.path)], None
+    seq = media.sequence
+    rate = f"{fps.numerator}/{fps.denominator}"
+    pre = ["-apply_trc", SEQUENCE_TRC, "-framerate", rate]
+    if seq.printf and not seq.missing:
+        return pre + ["-start_number", str(seq.first), "-i", str(seq.folder / seq.printf)], None
+    if tmp is None:
+        raise ValueError("a sequence with gaps needs a temp folder for its frame links")
+    links = Path(tmp) / "seq"
+    links.mkdir(exist_ok=True)
+    for k, n in enumerate(seq.frames):
+        os.symlink(seq.path(n).resolve(), links / f"f{k:08d}{seq.suffix}")
+    return (pre + ["-start_number", "0", "-i", str(links / f"f%08d{seq.suffix}")],
+            [n - seq.first for n in seq.frames])

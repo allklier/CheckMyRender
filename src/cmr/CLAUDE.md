@@ -116,6 +116,146 @@ class Black(Check):
   video width/height, timing file_start_timecode / program_start_timecode /
   program_duration_frames, audio sample_rate / bit_depth (`schemas._opt_int`).
 
+## Image sequences (D5; built 2026-11-30, report schema 1.6) - `exr.py`, `sequence.py`, `media.py`
+- Arguments (`cmr check`/`cmr probe`, job `inputs.mattes`; `sequence.parse_arg`): `DIR/sh.####.exr`
+  (hashes = padding asked for), `DIR/sh.%04d.exr` (`%%` = literal %), one frame `DIR/sh.1001.exr`
+  (an .exr always means its sequence), or a folder with exactly ONE sequence (several = error
+  listing them). Only `.exr` (any case) is a sequence (`is_sequence_arg`: suffix or folder; a movie
+  named `spot#1.mov` stays a file). Frame number = LAST digit run before the extension. Dot-files
+  (`._x`) ignored. Job `input:` (pick latest) still picks FILES only.
+- Scan (`open_sequence`): frames, `missing`, `duplicates` (one number, several names), `padding`
+  (one width = W; differing widths without leading zeros = 0 unpadded; else None + `odd_names`),
+  every frame's EXR header via `exr.read_header` (pure Python: magic, version flags, attribute list;
+  reads 64 KiB, more if the header is longer; first part only for multi-part). Verified against
+  OpenImageIO 3.2.2 / 2.5.18 on ffmpeg- and OIIO-written files. Cost: one small read per frame.
+- Time model (D6): FILE frame index = frame number - first number; gaps keep their place, so
+  timecodes stay continuous; findings carry file frames + TC and (sequence checks) evidence
+  `frame_numbers`. `MediaInfo.kind == "sequence"`, `.sequence` = SequenceInfo, `path` = display
+  pattern `DIR/sh.####.exr`, `container` `image_sequence`; video[0] from ffprobe of the FIRST frame
+  file, then overridden: `nb_frames` = first..last, `fps` = EXR `framesPerSecond` (either case: OIIO
+  3.2 writes `FramesPerSecond`) or None (timeline falls back to spec `video.fps`, else 25 with a
+  problem, as for files), width/height = display window, `channels`, `pixel_types`, `compression`;
+  timecode = first frame's `timeCode` attribute (`timecode_source` "exr timeCode"), else spec.
+- Verified ffmpeg facts (6.1.1 dev machine AND conda-forge 7.1.1, same results): ffprobe of one .exr
+  says r_frame_rate 25/1 (image2 default) whatever framesPerSecond says, pix_fmt gbrpf32le /
+  gbrapf32le for half AND float (decoder output), color_transfer linear, NO timecode tag even when
+  the EXR has timeCode; image2 `-framerate R -start_number N -i pat` STOPS at the first missing
+  number ("Could not open file"); the concat demuxer gives non-monotonic dts. EXR decoder option
+  `-apply_trc` (`ffmpeg -h decoder=exr`): linear 0.02 measures signalstats YAVG 20 without, 36 with
+  `-apply_trc bt709` (both builds).
+- Main pass input (`media.ffmpeg_input`): `-apply_trc bt709 -framerate FPS -start_number FIRST -i
+  DIR/printf` when no gaps, no duplicates, one padding; otherwise numbered symlinks `f%08d.exr`
+  (0..N-1) in the pass temp dir and a frame map (pass frame k -> file frame), applied to every
+  tap's records (`engine._remap`). Time base for sequences = 1/FPS (ffprobe's 1/25 is wrong).
+  `-apply_trc bt709`: EXR is scene-linear, the chains' thresholds are video codes; BT.709 OETF only,
+  no gamut conversion (documented, not silent). `file_identity` of a sequence: total size, frame
+  count, first MiB of first frame + last MiB of last.
+- Which checks run (`Check.media_kinds`, default `("file",)`): on a sequence a file-only check is
+  SKIPPED "not applicable to an image sequence (reads movie container, codec or audio data)"; a
+  sequence-only check is LEFT OUT of a movie run (logged INFO), so movie reports are unchanged.
+  Opted in: filename, timing.*, decode.errors (expects the EXISTING frame count), video.resolution,
+  video.fps (one rate; SKIPPED when no framesPerSecond), video.black_runs, video.blanking. New:
+  `sequence.frames` (missing runs at severity; duplicates and mixed padding at `naming_severity`,
+  default warn), `sequence.headers` (unreadable headers; `size`/`data_window` (only when size
+  equal)/`channels` ("R:half ...")/`compression`/tiled/deep/multipart differing from the first
+  readable frame, one finding per run; `timeCode` not following the frame numbers; param
+  `timecode: false` turns that off). Both in `final.yaml` (so every stock profile).
+- A sequence whose frames differ in size: the ffmpeg pass decodes only part (decode.errors says
+  how many); sequence.headers names the frames.
+- Known limits: per-finding WAIVERS on sequences cannot fingerprint (waivers.Fingerprinter opens the
+  path with ffmpeg as a movie): matching fails = "content changed"; category waivers work. DPX and
+  other formats: not supported (needs a header reader). Slate checks are file-only. Report path is
+  the argument as given (folder, pattern or frame), `files[].sequence` has the display pattern.
+
+## Analysis tier (D39; built 2026-11-30) - `analysis.py`, `checks/nonfinite.py`
+Optional checks on decoded frames as numpy arrays (D36/D37 build on this). Core stays PyYAML +
+jsonschema + ffmpeg: nothing imports numpy/OpenImageIO/akcommon at module import.
+
+```python
+from cmr.analysis import AnalysisCheck        # subclass of engine.Check
+from cmr.engine import register
+from cmr.model import Candidate
+
+@register
+class DarkFringe(AnalysisCheck):
+    id = "comp.dark_fringe"
+    requires_modules = ("numpy", "cv2")       # top-level names, find_spec (cheap); + frame modules
+    requires_inputs = ("mattes",)             # edit | offline | mattes (job.yaml inputs:, D38)
+    qualities = ("fast", "high")              # fast: frames.step(ctx) == 5
+    params_schema = check_params(threshold={"type": "number"})
+
+    def analyse(self, ctx, frames):           # replaces detect(); runs after the ffmpeg pass
+        m = ctx.inputs.mattes[0]; mseq = m.sequence(); msrc = m.frames()
+        out = []
+        for i, rgb in frames.iter(step=frames.step(ctx), width=1024):  # i = FILE frame index
+            k = m.pair(ctx.media, i, mseq)    # matte file frame index or None
+            alpha = msrc.read(k, channels=(m.channel,)) if k is not None else None
+            ...
+            out.append(Candidate(self.id, 0, i, i, score, [{"kind": "dark_fringe", "bbox": [...]}]))
+        return out
+
+    def evaluate(self, ctx, cands):           # as for every check: ctx.finding(...)
+        return [ctx.finding("...", frame_start=c.frame_start, frame_end=c.frame_end,
+                            candidate=c, evidence=c.evidence) for c in cands]
+```
+- Requirements: `AnalysisCheck.taps()` calls `requirements(ctx)` BEFORE the pass: missing modules
+  (own `requires_modules` + the frame source's: file = numpy, akcommon; sequence = numpy,
+  OpenImageIO) or a missing job input (`analysis.INPUT_MODULES`: edit -> akcommon; offline ->
+  numpy, akcommon; mattes -> numpy, OpenImageIO) = SKIPPED with "needs Python module(s) X (not
+  installed): install the analysis tier: install.sh --with-analysis" / "needs the job input
+  `mattes` (job.yaml `inputs: mattes:`)". Never ERROR. Default `media_kinds` both kinds.
+- `FrameSource` (`analysis.open_frames(ctx)`; `detect()` opens and closes it): `kind`,
+  `encoding` ("video_rgb" | "exr_float"), `count` (frames on the timeline incl. gaps), `available`
+  (readable file indices), `width`/`height` (native; EXR display window), `channels` (default),
+  `read(index, channels=None, width=None)` -> float32 [h, w, c], `iter(start=0, stop=None, step=1,
+  channels=None, width=None)` -> (index, array), `step(ctx)`. `width` = area reduction (box, integer
+  cell edges, height keeps aspect rounded to even). `FrameMissing` for a gap / outside the file.
+  - Movies (`MovieFrames`): akcommon.editorial.decode (`probe`, `FrameReader(info, width, hwaccel=
+    "none", start, count, ffmpeg)`): RGB 0..1 FULL range (legal->full once in swscale from the range
+    tag; untagged YUV assumed legal, `frames.info.range_assumed`), transfer as encoded; CPU decode
+    (no NVDEC: comparable results). read(i) seeks `-ss` before `-i`; iter decodes once and skips
+    for step > 1. Tested: read(i) == iter frame i on ProRes 422 10-bit (6.1.1 and 7.1.1).
+  - EXR (`ExrFrames`): OpenImageIO `ImageInput.open`/`read_image(0, 0, chbegin, chend, "float")`
+    (signatures from `help()` on OIIO 3.2.2; also run on 2.5.18): values AS STORED (no transfer,
+    gamut or range change; negatives and > 1 kept; NaN kept), data window placed in the display
+    window (outside = 0, overscan cut). Default channels R,G,B when all present, else all;
+    `all_channels` lists the file's. `read_exr(path, channels)` is the single-frame helper.
+- Run integration: same `cmr check` run, after the ffmpeg pass (checks run in id order; analysis
+  checks have no taps). `--quality`, findings cap, waivers (category; per-finding fingerprints
+  only for movie files), logging (paths redacted) apply unchanged. Run modes (D26): the decode
+  ffmpeg and numpy inherit nice/limits; `ctx.threads` = the run's filter-thread budget (2 in
+  background mode) for checks that set torch/OpenCV threads (not enforced by cmr).
+- CheckContext gained (additive): `inputs` (JobInputs or None), `ffmpeg_bin`, `ffprobe_bin`,
+  `threads`. Check gained `media_kinds`, `requires_inputs`.
+- Built-in: `image.nonfinite` (sequence only, off in stock profiles): NaN/Inf per frame over ALL
+  channels; one finding per run of affected (sampled) frames with max pixel count and channels.
+- `cmr doctor`: `analysis tier: available (numpy V, OpenImageIO V, cv2 V, torch V, akcommon V)` /
+  `partly installed (...); missing X: install the analysis tier: install.sh --with-analysis` /
+  `not installed`; never a doctor problem. OIIO 2.5 has no `__version__` (VERSION_STRING used).
+- Caution for tests/tools: a user site-packages (e.g. numpy in ~/.local) leaks into a conda
+  python; run env pythons with PYTHONNOUSERSITE=1 (the launcher uses `-I`).
+
+## Job `inputs:` (D38; report schema 1.6) - `inputs.py`, `config.job_inputs`
+- `inputs: {edit: PATH, offline: {file, edit, colour}, mattes: [{folder, pattern, channel}]}`
+  (JOB_SCHEMA, additionalProperties false at every level; `offline.file`, matte `folder` and
+  `pattern` required; `pattern` has no `/` and must be an EXR sequence name; `colour` matches
+  `^[A-Za-z0-9][A-Za-z0-9_.+-]*$`, default `rec709` = display-referred Rec.709/BT.1886 (D36); the
+  D36 check decides which names it understands; `channel` default `A`). Paths resolve like the
+  job's other paths and MUST exist: ConfigError exit 3 (`job inputs: edit PATH not found`).
+- `job_settings()["inputs"]` -> `JobInputs.from_settings` in `cmr check` -> `run_file(...,
+  inputs=)` -> `ctx.inputs` (None without the block). `JobInputs.has(name)`, `.given()`,
+  `.read_edit("edit"|"offline", fps)` (akcommon.editorial.editxml.Edit), `.cuts(timeline,
+  which="edit")` -> sorted FILE frames f with a cut between f-1 and f (every event's rec_in and
+  rec_out, all tracks, inside 1..file_frames-1). Placement: EDL by record TC (f = record_start +
+  rec - timeline.start_frame) when the file has a TC source; otherwise edit frame 0 = program start
+  (else 0). InputError when the edit rate differs. UNVERIFIED on real exports (unit-tested on a
+  hand-written CMX3600). `MatteInput.sequence()`, `.frames()` (ExrFrames), `MatteInput.pair(media,
+  i, matte_seq)`: EXR final = same frame NUMBER; movie final = matte first + i; None = no frame.
+- Report 1.6 (additive; `cmr waive` accepts 1.0-1.6): top-level `inputs: {given {edit, offline,
+  mattes}, used {input: [check ids]}}` only when the job file has `inputs:`; "used" = checks that
+  declare the input and ended with a result other than SKIPPED/ERROR (engine `inputs_used` per
+  file, merged by build_report). Also `files[].sequence` (summary) for sequences.
+
 ## job.yaml as the entry point (D31; report schema 1.4)
 - Job file (`config.JOB_SCHEMA`, `job_version: 1`): sections `job` / `deliverables` / `slate`
   (merged into the spec as before, D27) plus top-level run keys `spec`, `profile`, `waivers`,
