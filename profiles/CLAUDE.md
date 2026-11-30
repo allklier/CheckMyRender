@@ -4,6 +4,9 @@ A profile is the *rules*: which checks run, tolerances, severities, quality mode
 spec sheet via `${spec.*}` (see ../examples/CLAUDE.md). Decisions: ../CLAUDE.md (D3, D4, D8, D14).
 
 - `final.yaml` - base rules, all checks.
+- final.yaml also lists `sequence.frames` (naming_severity warn) and `sequence.headers`: they run on
+  EXR sequences only and are left out of movie runs (no report change for movies). `image.nonfinite`
+  (analysis tier) is in no stock profile: enable per job.
 - `review.yaml` - extends final: fast blanking and black_runs (`quality: fast`), filename info-only,
   captions off, blanking and loudness are warnings, blanking `dark_edge_mode: info`, looser
   black-run and silence limits (24 frames).

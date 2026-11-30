@@ -511,6 +511,47 @@ Not installer issues: make_spot.py refused an output folder under the parent of 
 guard applies only when that parent holds a `pyproject.toml`); the Mac test run needs
 `src/cmr/__init__.py` next to `tests/` for `test_build_rejects_mismatched_wheel`.
 
+## Analysis tier `--with-analysis` (D39; built 2026-11-30)
+- Flags: `--with-analysis` (remembered in install-state `analysis=1`; a plain re-run keeps it),
+  `--no-analysis` (records 0; packages already in the env stay until --uninstall),
+  `--analysis-torch cpu|cuda` (remembered as `analysis_torch`; default cuda when `nvidia-smi` is on
+  PATH on Linux, else cpu). environment.yml lines tagged `# cmr:analysis`: numpy (deduplicated with
+  the demo's), py-openimageio, py-opencv, pytorch; on Linux install.sh writes `pytorch=*=cpu*` /
+  `pytorch=*=cuda*` (conda-forge build strings `cpu_mkl_py312_*`, `cuda129_mkl_py312_*`, `conda
+  search`, 2026-11-30); macOS: plain `pytorch` (osx-arm64 solve UNVERIFIED). An existing env gets
+  the packages through `conda install` when py-openimageio or pytorch is missing.
+- akcommon: `vendor/akcommon-<v>-py3-none-any.whl` + `vendor/akcommon.pin` in the bundle; install.sh
+  checks the wheel's sha256 against the pin (and SHA256SUMS), then `pip install --no-deps --no-index
+  --force-reinstall` (skipped when that version's dist-info is there and nothing changed). Verify
+  step: `cmr doctor` must say `analysis tier: available`, else exit 1.
+- Pin: `installer/akcommon.pin` (version 0.1.1, tag v0.1.1, commit c9f1832..., wheel sha256
+  4267db03...). build_bundle.sh: `--akcommon-repo DIR` (or env AKCOMMON_REPO) builds from `git
+  archive <tag>` with SOURCE_DATE_EPOCH = tag commit time (`pip wheel --no-deps --no-index
+  --no-build-isolation`; two builds byte-identical with setuptools 78.1), checks tag -> commit and
+  wheel sha256 against the pin; `--akcommon-wheel FILE` uses a given wheel (sha must match);
+  `--no-akcommon` builds a bundle without vendor/ (install.sh --with-analysis then refuses). One
+  of the three is required (no default path: machine specifics stay out of the repo).
+- Free space: + NEED_MB_ANALYSIS_CPU 2560 / NEED_MB_ANALYSIS_CUDA 9216 when the tier is still to
+  be added; the space hint suggests `--analysis-torch cpu` for cuda.
+- conda solve (linux-64, conda 24.9.2, `--override-channels -c conda-forge`, 2026-11-30) with the
+  existing pins python 3.12 / ffmpeg 7.1.1 / tesseract 5.5.2 / leptonica 1.87: solves in ~23 s.
+  The ffmpeg 7.1.1 pin holds the tier at py-openimageio 2.5.18.0 (OIIO 3.2 is current),
+  py-opencv 4.12.0 headless (5.1 current), pytorch 2.8.0 (2.15 current), numpy 2.5.5: all above
+  akcommon's floors (numpy 2.0, OpenCV 4.10, torch 2.7, OIIO 2.5). CPU: 223 packages, 664 MB
+  download, env 2.6 GB (base env with ffmpeg + tesseract ~1.2 GB: the tier adds ~1.4 GB, mostly
+  MKL + libtorch_cpu 310 MB). CUDA (cuda-version 12.9, cudnn 9.10, nccl): 250 packages, 4.4 GB
+  download, also solves cleanly on this machine (NVIDIA driver present); installed size not measured.
+- Real run (throwaway HOME, warm package cache, `--yes --no-demo --with-analysis --analysis-torch
+  cpu`, conda from PATH): 19 s, env 2620 MB, doctor `analysis tier: available (numpy 2.5.5,
+  OpenImageIO 2.5.18.0, cv2 4.12.0, torch 2.8.0, akcommon 0.1.1)`, `image.nonfinite` through the
+  launcher found the planted NaN/Inf frames. Cold download time not measured.
+- Tests (fakes): `test_with_analysis_installs_and_is_remembered`, `test_analysis_added_later_and_
+  default_off`, `test_analysis_torch_auto_and_bad_value`, `test_analysis_needs_a_pinned_vendor_
+  wheel`, `test_analysis_doctor_failure_stops`, `test_build_rejects_unpinned_akcommon_wheel`,
+  `test_built_bundle_vendors_pinned_akcommon` (needs AKCOMMON_REPO; the `built` fixture uses
+  --no-akcommon without it). bash 5 only: bash 3.2 (Mac) UNVERIFIED for the new lines (no 3.2-only
+  constructs used: no arrays beyond the existing SPECS pattern, no `declare -A`).
+
 ## Still UNVERIFIED
 - D33: a real `install.sh --root ~/Desktop/Tools/cmr` over the hand-made trial (its state has no
   `prefix=`; tested with fakes only: `test_single_folder_trial_state`); upgrade from a real

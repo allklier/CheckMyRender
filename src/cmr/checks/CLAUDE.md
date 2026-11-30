@@ -418,6 +418,15 @@ smaller (UNVERIFIED, no real renders here).
 - `timing.timecode_start` FAILs when a file has no embedded timecode (mp4 cannot carry a tmcd track). For such files turn
   the check off in the profile (`timing.timecode_start: {enabled: false}`) instead of changing the check.
 
+## Image sequences and the analysis tier (D5, D39; 2026-11-30)
+Detail in src/cmr/CLAUDE.md ("Image sequences", "Analysis tier"). Checks declare `media_kinds`;
+on an EXR sequence only filename, timing.*, decode.errors, video.resolution, video.fps,
+video.black_runs and video.blanking run (EXR decoded with `-apply_trc bt709`, so the video-code
+thresholds see BT.709-encoded values, not linear light); the rest is SKIPPED "not applicable to an
+image sequence". New: `sequence.frames`, `sequence.headers` (checks/sequence.py, sequence only),
+`image.nonfinite` (checks/nonfinite.py, analysis tier, off by default). Black-run and blanking
+thresholds on real EXR comps: UNVERIFIED (calibrated on video).
+
 ## Known problems and limits
 - Mono-per-channel streams are merged for loudness and judged together by silence /
   silent_channel when the spec declares `audio.programs`; audio.layout does not merge them; layouts other than mono/stereo/5.1/7.1 -> SKIPPED there.
