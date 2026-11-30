@@ -68,6 +68,9 @@ checks:
       "EBU R128": {target_lufs: -23, tolerance_lu: 1, true_peak_max_dbtp: -1}
       "ATSC A/85": {target_lufs: -24, tolerance_lu: 2, true_peak_max_dbtp: -2}
     # lra_max_lu: 20              # optional loudness-range limit
+  sequence.frames:                # EXR sequences only (D5; left out for movie files): gaps,
+    naming_severity: warn         # duplicate frame numbers / mixed padding at naming_severity
+  sequence.headers: {}            # EXR sequences only: unreadable or differing headers, timeCode continuity
   audio.silence:                  # dead zones in the program range: per declared program, else per stream
     audio: "${spec.audio}"        # optional spec audio.programs and audio.allowed_silence (declared intended silence)
     threshold_dbfs: -60           # frame is silent when all channels peak below this

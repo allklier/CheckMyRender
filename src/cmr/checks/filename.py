@@ -50,6 +50,7 @@ def expected_filename(job: dict, tags: dict, ns: dict | None = None) -> str:
 @register
 class Filename(Check):
     id = "filename"
+    media_kinds = ("file", "sequence")   # D5: also image sequences
     params_schema = check_params(job=OPT_OBJ, tags={"type": "object"}, deliverables=OPT_OBJ)
     lazy_params = ("tags",)
 

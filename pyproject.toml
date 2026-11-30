@@ -29,3 +29,7 @@ version = {attr = "cmr.__version__"}
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+markers = [
+    "smoke: fast test per module incl. invariant gates (whole smoke tier < 60 s)",
+    "slow: takes ~2 s or more",
+]
