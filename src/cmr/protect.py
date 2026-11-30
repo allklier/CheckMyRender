@@ -128,8 +128,18 @@ def _inside(path: str, root: str) -> bool:
 
 def writable_mounts(root: Root, mountinfo: str | None = None) -> list[str]:
     """Mount points at or below the root that are NOT read-only (e.g. a FUSE mount that
-    appeared after the sandbox started: such mounts propagate into it writable)."""
-    return [mp for mp, ro in mounts(mountinfo) if not ro and _inside(mp, root.real)]
+    appeared after the sandbox started: such mounts propagate into it writable). mountinfo
+    also lists mounts that are hidden under another one at the same path (bubblewrap's
+    `--dev-bind / /` copy of a mount under the read-only bind on top of it), so each mount
+    point is judged by os.statvfs of its PATH, which sees the mount on top."""
+    out = []
+    for mp in dict.fromkeys(mp for mp, ro in mounts(mountinfo) if not ro and _inside(mp, root.real)):
+        try:
+            if not os.statvfs(mp).f_flag & os.ST_RDONLY:
+                out.append(mp)
+        except OSError:      # gone, or only under a hidden mount: nothing visible to write
+            pass
+    return out
 
 
 def status(roots: list[Root], mountinfo: str | None = None) -> dict:

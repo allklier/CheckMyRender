@@ -59,10 +59,22 @@ MOUNTINFO = """\
 """
 
 
-def test_mountinfo_writable_mounts_below_a_root():
+def test_mountinfo_writable_mounts_below_a_root(monkeypatch):
     assert ("/mnt/share/sub dir", True) in protect.mounts(MOUNTINFO)
     r = protect.Root("/mnt/share", "/mnt/share", "install")
+    seen = []
+
+    class V:
+        f_flag = 0
+
+    def statvfs(p):     # the PATH decides (the mount on top), not the mountinfo line
+        seen.append(p)
+        return V()
+    monkeypatch.setattr(protect.os, "statvfs", statvfs)
     assert protect.writable_mounts(r, MOUNTINFO) == ["/mnt/share/later"]   # not /mnt/shareother
+    assert seen == ["/mnt/share/later"]
+    V.f_flag = os.ST_RDONLY     # a hidden rw copy under a read-only bind: not writable
+    assert protect.writable_mounts(r, MOUNTINFO) == []
 
 
 @pytest.mark.smoke
@@ -82,7 +94,10 @@ def test_status_refusal_and_override(tmp_path, monkeypatch):
 
     class V:
         f_flag = os.ST_RDONLY
-    monkeypatch.setattr(protect.os, "statvfs", lambda p: V())
+
+    class W:
+        f_flag = 0
+    monkeypatch.setattr(protect.os, "statvfs", lambda p: W() if p.endswith("later") else V())
     mi = f"30 22 0:40 / {share} ro - fuse x rw\n31 30 0:41 / {share}/later rw - fuse y rw\n"
     st = protect.status(roots[:1], mountinfo=mi)
     assert st["problems"] == [f"protected root {share}: writable mount(s) below it: {share}/later"]
