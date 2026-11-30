@@ -11,6 +11,7 @@ class SlatePresent(SlateCheck):
     """head_layout has a slate segment (else SKIPPED: unslated variant) and the template's
     required labels are found on every frame read."""
     id = "slate.present"
+    media_kinds = ("file", "sequence")   # D27 addendum: also EXR sequences
     params_schema = schema()
 
     def evaluate(self, ctx, candidates):
@@ -44,6 +45,7 @@ class SlateConsistency(SlateCheck):
     side has a low-confidence word is an UNCERTAIN read, not a slate change. A field found on
     one frame only is slate.present's finding (not repeated here)."""
     id = "slate.consistency"
+    media_kinds = ("file", "sequence")
     params_schema = schema()
 
     def evaluate(self, ctx, candidates):

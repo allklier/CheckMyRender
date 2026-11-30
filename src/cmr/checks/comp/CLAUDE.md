@@ -256,3 +256,35 @@ plates): use `hues: [green]` or quality fast. CPU only (OpenCV); GPU not needed 
 - Mattes are what make the detectors reliable: with mattes every detector except hard edges
   reaches >= 5/8 detection at precision >= 0.86; from the final alone the dark fringe is weak
   (2/8: physics, no dip when the element is darker than the background).
+
+## Program range and matte offsets (D38 addendum, 2026-11-30)
+- Every comp.* check analyses only the PROGRAM range (`program_start`..`program_end`, D7): a
+  slate frame read as a dozen soft "edges" in the template e2e test.
+- Mattes pair through `MatteInput.pair` with the matte's `offset` (render = matte + offset).
+- `inputs.matte_offset` (checks/inputs_offset.py; analysis tier, numpy + OpenImageIO; input
+  mattes; off in stock profiles; default severity WARN): per matte, on `frames` program frames
+  (6 high, 3 fast, evenly spaced), edge maps at `width` 512: render = gradient magnitude of
+  log2 luminance, matte = gradient magnitude of the clipped alpha; score = cosine similarity;
+  candidates configured (or 0) +- `search` (3); a sample counts only when every candidate has
+  its matte frame; mean per candidate; measured = best when (best - second) / best >=
+  `min_margin` (0.05) and best is not on the edge of the range. Findings: PASS confirmed,
+  `mismatch_severity` (WARN) when configured differs, INFO measured (not configured), INFO
+  not measurable (static matte, range edge, no usable frame or another matte raster).
+  Evidence `kind: matte_offset` {centre, search, frames (render numbers), scores, best,
+  runner_up, margin, measured, reason, configured, pattern, matte}.
+- Measured: synthetic moving disc (synth.comp): planted offsets 1, 0, -2 (configured 1 / None
+  / 0) all found, margins 0.30-0.43; a static matte = not measurable. Cost at 4096x2304
+  (EXR, dev machine): 2.3 s with 3 samples, 3.3 s with 6. Real mattes: UNVERIFIED.
+- Tests: tests/comp/test_matte_offset.py (smoke: `measure` on in-memory frames; slow: e2e with
+  a 1-frame slate and a matte numbered one earlier: configured 1 PASS, none INFO +1, 0 WARN).
+- `inputs.coverage` (checks/inputs_coverage.py, core check, no tier; user decision
+  2026-11-30): one INFO finding per input (each matte, the offline) and run, frames = the
+  program range, evidence `kind: coverage` {input, pattern, offset, picture, paired}: "N of M
+  picture frames (offset +k)" or "frames A-B of C-D (offset +k)" when the paired frames are
+  one run, then the unpaired frames as compact ranges ("... without a matte frame" / "... not
+  in the offline"). Chosen as ONE dedicated check (not per comp check, not a run notice: run
+  notices are for the input pick and raise the exit code; a finding at INFO does not). Mattes
+  pair by `MatteInput.pair`, the offline by number - offset (a movie offline: file frames
+  0..N-1 from cmr's probe + timeline). Never WARN/FAIL. Test: tests/test_inputs_coverage_media.py
+  (matte shorter than the render, matte with a gap, full matte, gap without offset, JPEG
+  offline with offset +2).

@@ -18,6 +18,7 @@ check.py.
 from __future__ import annotations
 
 import math
+import os
 import subprocess
 import tempfile
 from dataclasses import dataclass, field
@@ -73,6 +74,92 @@ def final_view(transform: cs.Transform, arr) -> np.ndarray:
     """Final frame -> the offline's code values (for structure: mapping, alignment)."""
     ref = transform.final_to_ref(np.nan_to_num(arr[..., :3], nan=0.0, posinf=0.0, neginf=0.0))
     return np.clip(transform.ref_to_offline_code(ref), 0.0, 1.0).astype(np.float32)
+
+
+def offline_copy(off: dict, tmpdir: Path, fps, ffmpeg, ffprobe, max_width: int) -> tuple[str, int, dict]:
+    """The offline as something akcommon's decoder can open: (path, first frame number,
+    info). A movie is used as it is (first = 0: its frame numbers are file frame indices).
+    An image sequence (D38 addendum; akcommon decode opens one path with `-i` and has no
+    image2 options) becomes a lossless FFV1 copy in `tmpdir`: numbered links 0..N-1 (a missing
+    number holds the previous frame, so frame k of the copy = number first + k), read by the
+    image2 demuxer (`-framerate FPS -start_number 0`), at most `max_width` wide (area
+    reduction), gbrp (8-bit sources) or gbrp16le. JPEG = BT.601 full-range Y'CbCr: ffmpeg's
+    swscale converts it with that matrix (verified exact on 6.1.1 and 7.1.1: a cv2 JPEG of
+    RGB 180/200/40 decodes to 180/200/40). Code values are kept as stored: the offline's
+    `colour` declares what they mean (an 8-bit JPEG declared `lin_*` = linear code values,
+    quantised in 1/255 steps). EXR frames: values clipped to 0..1 (16-bit)."""
+    if not off.get("sequence"):
+        return off["file"], 0, {"kind": "file"}
+    from akcommon.editorial import decode
+    from ...sequence import IMAGE_EXTS, open_sequence
+    seq = open_sequence(off["file"], read_headers=False, exts=IMAGE_EXTS)
+    links = tmpdir / "offline_links"
+    links.mkdir()
+    have, cur = set(seq.frames), seq.first
+    for k in range(seq.length):
+        n = seq.first + k
+        cur = n if n in have else cur
+        os.symlink(seq.path(cur).resolve(), links / f"f{k:08d}{seq.suffix}")
+    first_link = links / f"f{0:08d}{seq.suffix}"
+    info = decode.probe(first_link, ffprobe=ffprobe)
+    w, h = info.width, info.height
+    if w > max_width:
+        w, h = max_width, max(2, int(round(info.height * max_width / info.width / 2)) * 2)
+    pix = "gbrp" if info.bit_depth <= 8 and seq.suffix.lower() != ".exr" else "gbrp16le"
+    out = tmpdir / "offline_copy.mkv"
+    rate = f"{Fraction(fps).numerator}/{Fraction(fps).denominator}"
+    cmd = [ffmpeg, "-v", "error", "-nostdin", "-y", "-framerate", rate, "-start_number", "0",
+           "-i", str(links / f"f%08d{seq.suffix}"),
+           "-vf", f"scale={w}:{h}:flags=area,format={pix}", "-c:v", "ffv1", str(out)]
+    p = subprocess.run(cmd, capture_output=True)
+    if p.returncode:
+        raise RuntimeError("ffmpeg could not read the offline image sequence: "
+                           + p.stderr.decode(errors="replace").strip()[-300:])
+    return str(out), seq.first, {"kind": "sequence", "pattern": seq.display, "first": seq.first,
+                                 "last": seq.last, "missing": len(seq.missing),
+                                 "size": [info.width, info.height], "copy_size": [w, h],
+                                 "pix_fmt": pix}
+
+
+def measured_offsets(maps, off_first: int, final_first: int) -> list[dict]:
+    """Per mapped offline shot: the measured frame offset in NUMBER terms (render frame =
+    offline frame + offset), from the mapping's index offset (final index - offline index)."""
+    return [{"shot": k + 1, "offset": int(m.offset) - off_first + final_first,
+             "confident": bool(m.confident)}
+            for k, m in enumerate(maps) if m.offset is not None]
+
+
+def offset_verdict(measured: list[dict], configured: int | None) -> dict | None:
+    """{configured, measured (one value or None), per_shot, agrees}: the offline's offset as the
+    pictures show it. One value when every mapped shot shows the same offset (a single shot, or
+    an offline that runs in sync with the render); per-shot values otherwise (a stringout with
+    handles: an offset is then not one number). Only CONFIDENT mappings (akcommon: found by
+    picture with a clear offset, in order, at speed 1) count; the others stay in per_shot."""
+    sure = [x for x in measured if x["confident"]]   # an unconfident mapping is not evidence
+    if not sure:
+        return None if not measured else {"configured": configured, "measured": None,
+                                           "per_shot": measured}
+    vals = sorted({x["offset"] for x in sure})
+    one = vals[0] if len(vals) == 1 else None
+    out = {"configured": configured, "measured": one, "per_shot": measured}
+    if configured is not None:
+        out["agrees"] = [x["shot"] for x in sure if x["offset"] == configured]
+        out["disagrees"] = [x["shot"] for x in sure if x["offset"] != configured]
+    return out
+
+
+def place_by_offset(maps, configured: int, off_first: int, final_first: int, n_final: int) -> int:
+    """Mapping prior: offline shots the pictures did not place are put where the configured
+    offset says (index offset = offset + offline first - final first), when that lies inside
+    the final; noted on the map. Returns how many."""
+    e = configured + off_first - final_first
+    placed = 0
+    for m in maps:
+        if m.offset is None and 0 <= m.rec_in + e < n_final:
+            m.offset, m.speed = e, 1.0
+            m.notes.append("placed by the configured offset (not found in the pictures)")
+            placed += 1
+    return placed
 
 
 # --- step 1: cuts --------------------------------------------------------------------------
@@ -304,8 +391,6 @@ class Settings:
 
 def run(ctx, frames, st: Settings) -> dict:
     """The whole analysis; returns {shots: [ShotResult], verdicts..., job...} for check.py."""
-    from akcommon.editorial.match import map_shots
-    from akcommon.editorial.noise import combine_floors, shot_floor
     import torch
     # one torch thread: torch 2.8 (conda-forge CPU build) hit an INTERNAL ASSERT in boolean-mask
     # indexing (TensorAdvancedIndexing.cpp, thread_count_nonzero) inside akcommon's residual
@@ -313,10 +398,22 @@ def run(ctx, frames, st: Settings) -> dict:
     torch.set_num_threads(1)
     transform = cs.Transform(st.final_space, st.offline_space)
     off = ctx.inputs.offline
-    off_path = off["file"]
     tl = ctx.timeline
     out: dict = {"transform": {"final": st.final_space.name, "final_from": st.final_space_source,
                                "offline": st.offline_space.name}}
+    with tempfile.TemporaryDirectory(prefix="cmr_offline_src_") as keep:
+        with log.phase(LOG, "offline source"):
+            off_path, off_first, out["offline_source"] = offline_copy(
+                off, Path(keep), tl.fps, ctx.ffmpeg_bin, ctx.ffprobe_bin,
+                max(2 * st.analysis_width, MATCH_WIDTH))
+        return _run(ctx, frames, st, transform, off, off_path, off_first, out)
+
+
+def _run(ctx, frames, st, transform, off, off_path, off_first, out) -> dict:
+    from akcommon.editorial.match import map_shots
+    from akcommon.editorial.noise import combine_floors, shot_floor
+    import torch
+    tl = ctx.timeline
     with log.phase(LOG, "offline stringout"):
         res = stringout(off_path, ctx.ffmpeg_bin, ctx.ffprobe_bin, ctx.threads)
     n_off = int(res["frames"])
@@ -349,8 +446,13 @@ def run(ctx, frames, st: Settings) -> dict:
     fin_luma = _fit_size(fin_luma, (w, h))
     maps, minfo = map_shots(off_luma, fin_luma, off_shots, fin_shots, dev=torch.device("cpu"))
     gaps = fill_gaps(maps, off_shots, off_luma, fin_luma, torch.device("cpu"))
+    final_first = ctx.media.sequence.first if ctx.media.kind == "sequence" else 0
+    cfg = off.get("offset")
+    out["offset"] = offset_verdict(measured_offsets(maps, off_first, final_first), cfg)
+    placed = place_by_offset(maps, cfg, off_first, final_first, frames.count) if cfg is not None else 0
     out["mapping"] = {"offline_shots": len(off_shots), "final_shots": len(fin_shots),
                       "order_violations": len(minfo["order_violations"]), "found_between": gaps,
+                      "placed_by_offset": placed,
                       "final_shots_not_found": [list(fin_shots[j]) for j in minfo["extra_del_shots"]]}
     results: list[ShotResult] = []
     k = st.frames_per_shot

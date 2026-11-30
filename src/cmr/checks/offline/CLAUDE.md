@@ -170,6 +170,34 @@ shot 1.73 (rec709) / 2.04 (slog3) DE against the 2.5 limit (the tightest margin 
 A UHD EXR frame reads in ~0.2 s (7.5x HD), so a UHD final scans at ~5 frames/s: about 90 s
 per 434 frames.
 
+## Image-sequence offlines and the frame offset (D38 addendum, 2026-11-30)
+- `pipeline.offline_copy`: akcommon's decoder opens ONE path with `-i` (no image2 options:
+  framerate, start_number), so an offline image sequence becomes a lossless FFV1 copy in a
+  temp dir for the whole run: numbered symlinks 0..N-1 (a gap holds the previous frame, so
+  copy frame k = number first + k), `ffmpeg -framerate FPS(final) -start_number 0 -i
+  f%08d.ext -vf scale=W:H:flags=area,format=gbrp|gbrp16le -c:v ffv1`; width capped at
+  max(2 x analysis_width, 256) = 1280 by default. JPEG: swscale's default BT.601 full-range
+  matrix = JFIF (verified exact: a cv2 JPEG of RGB 180/200/40 decodes to 180/200/40 on 6.1.1
+  and 7.1.1). 8-bit sources gbrp, others (16-bit PNG/TIFF, EXR) gbrp16le; EXR values clip to
+  0..1. Code values are kept: `colour:` declares them (`lin_sgamut3cine` on an 8-bit JPEG =
+  linear code values in 1/255 steps: coarse shadows; UNVERIFIED on a real job). Summary
+  evidence `offline_source` {kind, pattern, first, last, missing, size, copy_size, pix_fmt}.
+- Offset: per mapped shot, measured number offset = map index offset - offline first + final
+  first (`measured_offsets`); `offset_verdict` uses CONFIDENT maps only (an unconfident map on
+  flat content gave a bogus WARN in the template e2e test); one value only when all agree.
+  Findings `kind: offset`: not configured -> INFO "measured +N"; configured and a confident
+  shot differs -> `offset_severity` (WARN) naming shots and values; agreement -> nothing
+  (numbers in the summary's `offset`). Prior: shots the pictures did not place get the
+  configured offset (`place_by_offset`, noted on the map, `mapping.placed_by_offset`).
+  Meaningful for an offline in sync with the render (one shot, or no extra handles); a
+  stringout with per-shot handles has one offset per shot (test: +3, +9, +15, +21).
+- Tests (`tests/test_offline_colour_media.py`, slow): JPEG sequence offline (`sh_ref1001.jpg`,
+  no separator) with the edit: the confused shot still flagged and named, offset WARN for
+  shots 2-4; a synced offline (every final frame, numbered 2001..): INFO -1000 when not
+  configured, nothing when -1000, WARN when -999. Pass on ffmpeg 6.1.1 and 7.1.1.
+- Real-case note: a single-shot comp has no neighbours, so offline.colour reports only the
+  offset and (scene-referred offline, e.g. `lin_sgamut3cine`) the whole-job note.
+
 ## Known limits / open
 - Partial-frame confusion (one comp element in the wrong space) is outvoted by the robust
   whole-frame fit: not detected. Tile-wise fits are the next step if needed.

@@ -8,8 +8,10 @@ Argument forms (`cmr check ARG`, job `inputs.mattes`):
                      what counts: a different width is reported, not rejected)
 - one frame          `DIR/shot.1001.exr` (an .exr file always means "its sequence")
 - a folder           `DIR/` holding the frames of exactly ONE sequence
-The frame number is the LAST digit run before the extension (`shot_v002.1001.exr` -> 1001).
-Only OpenEXR (.exr, any case) for now; DPX would need its own header reader.
+The frame number is the LAST digit run before the extension (`shot_v002.1001.exr` -> 1001;
+`shot_ref1001.jpg` -> 1001: no separator needed). Finals and mattes: OpenEXR only (.exr, any
+case; DPX would need its own header reader). The job's offline (D38 addendum) may also be a
+JPEG/PNG/TIFF sequence (`IMAGE_EXTS`; no headers read, decoded by ffmpeg's image2).
 
 Time model (D6): file frame index = frame number - first frame number, so a gap keeps its
 place on the timeline (timecodes stay continuous); `frames` lists the numbers that exist.
@@ -27,6 +29,7 @@ from . import exr
 from .textnorm import nfc
 
 EXTS = (".exr",)
+IMAGE_EXTS = (".exr", ".jpg", ".jpeg", ".png", ".tif", ".tiff")   # offline sequences (D38)
 _PRINTF = re.compile(r"%(0?)(\d*)d")
 _HASHES = re.compile(r"#+")
 _NUMBERED = re.compile(r"^(.*?)(\d+)(\.[A-Za-z0-9]+)$")
@@ -157,14 +160,15 @@ def _scan(folder: Path, prefix: str, suffix: str) -> dict[int, list[str]]:
     return by_num
 
 
-def _from_folder(folder: Path) -> tuple[str, str]:
+def _from_folder(folder: Path, exts=EXTS) -> tuple[str, str]:
     groups = Counter()
     for n in os.listdir(folder):
         m = _NUMBERED.match(nfc(n))
-        if m and m.group(3).lower() in EXTS and not n.startswith(".") and (folder / n).is_file():
+        if m and m.group(3).lower() in exts and not n.startswith(".") and (folder / n).is_file():
             groups[(m.group(1), m.group(3))] += 1
     if not groups:
-        raise SequenceError(f"no EXR frames in folder {folder}")
+        kind = "EXR" if exts == EXTS else "image"
+        raise SequenceError(f"no {kind} frames in folder {folder}")
     if len(groups) > 1:
         names = ", ".join(f"{p}#{s} ({c} files)" for (p, s), c in sorted(groups.items()))
         raise SequenceError(f"folder {folder} holds several sequences ({names}): give a pattern "
@@ -172,12 +176,12 @@ def _from_folder(folder: Path) -> tuple[str, str]:
     return next(iter(groups))
 
 
-def parse_arg(path: str | Path) -> tuple[Path, str, str, int | None]:
+def parse_arg(path: str | Path, exts=EXTS) -> tuple[Path, str, str, int | None]:
     """-> (folder, prefix, suffix, padding asked for or None). SequenceError when the argument
-    is not a sequence form."""
+    is not a sequence form. `exts`: extensions a one-frame name or a folder may have."""
     p = Path(path)
     if p.is_dir():
-        return (p, *_from_folder(p), None)
+        return (p, *_from_folder(p, exts), None)
     name = nfc(p.name)
     m = _PRINTF.search(name)
     if m:
@@ -187,15 +191,17 @@ def parse_arg(path: str | Path) -> tuple[Path, str, str, int | None]:
     if m:
         return p.parent, name[:m.start()], name[m.end():], len(m.group(0))
     m = _NUMBERED.match(name)
-    if m and m.group(3).lower() in EXTS:
+    if m and m.group(3).lower() in exts:
         return p.parent, m.group(1), m.group(3), None
-    raise SequenceError(f"{path}: not an image sequence (use DIR/name.####.exr, "
-                        "DIR/name.%04d.exr, one frame DIR/name.1001.exr, or a folder)")
+    ext = "exr" if exts == EXTS else "jpg"
+    raise SequenceError(f"{path}: not an image sequence (use DIR/name.####.{ext}, "
+                        f"DIR/name.%04d.{ext}, one frame DIR/name.1001.{ext}, or a folder)")
 
 
-def open_sequence(path: str | Path, read_headers: bool = True) -> SequenceInfo:
-    """Scan the folder for the sequence `path` names; read every frame's EXR header."""
-    folder, prefix, suffix, _ = parse_arg(path)
+def open_sequence(path: str | Path, read_headers: bool = True, exts=EXTS) -> SequenceInfo:
+    """Scan the folder for the sequence `path` names; read every frame's EXR header (EXR
+    only: other image types have no header reader, `headers` stays empty)."""
+    folder, prefix, suffix, _ = parse_arg(path, exts)
     if not folder.is_dir():
         raise SequenceError(f"folder {folder} not found")
     by_num = _scan(folder, prefix, suffix)
@@ -215,7 +221,7 @@ def open_sequence(path: str | Path, read_headers: bool = True) -> SequenceInfo:
         padding = None
         odd = sorted(x for x, d in digits.items() if len(d) != common)
     seq = SequenceInfo(folder, prefix, suffix, padding, sorted(by_num), names, dups, odd)
-    if read_headers:
+    if read_headers and suffix.lower() in EXTS:
         for n in seq.frames:
             try:
                 seq.headers[n] = exr.read_header(seq.path(n))

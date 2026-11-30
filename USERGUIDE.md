@@ -1694,6 +1694,69 @@ hides it, and only a comparison with the plate can find it. A mistake in part of
 only (one element of a comp) is outvoted by the rest of the frame. A single-shot final has no
 neighbours. The final must hold the shots in cut order (a conform, or a stringout of comps).
 
+**The offline as an image sequence.** `file:` may name a JPEG, PNG, TIFF or EXR sequence: a
+pattern (`ref/sh010_ref####.jpg`, `ref/sh010_ref.%04d.jpg`), one frame (`ref/sh010_ref1001.jpg`)
+or a folder holding one sequence. The frame number may follow the name without a separator.
+A missing number repeats the frame before it. cmr makes a temporary lossless copy (at most
+1280 px wide) for the analysis. `colour:` says what the code values mean, also for an 8-bit
+JPEG: `lin_sgamut3cine` takes them as linear light as declared (8-bit linear has coarse steps
+in the shadows: the colour fit only uses unclipped, flat areas, but expect less precision).
+EXR offlines are clipped to 0..1.
+
+**Frame offset.** `offset:` = render frame minus offline frame, by frame number (a movie
+counts from 0). Example: the offline starts at 1001 = render 1009 (8-frame head handle) ->
+`offset: 8`. cmr reads the offset from the pictures (the shot mapping) and reports it:
+not configured -> an INFO line with the measured value; configured but the pictures show
+another -> WARN (`offset_severity`) naming the shots. Only confidently mapped shots count, and
+only when all agree is there one value (a stringout with handles has one offset per shot).
+Shots the pictures could not place use the configured offset.
+
+```yaml
+inputs:
+  offline:
+    file: ref/XYZ_010_020_ref####.jpg
+    colour: lin_sgamut3cine
+    offset: 8
+```
+
+### inputs.coverage: which frames have a matte or offline frame
+
+One INFO line per job input (each matte, the offline) and run, shared by every check that uses
+that input: how many PICTURE frames (the program range: slate excluded) have a paired input
+frame after the input's `offset`, and which do not, as compact frame ranges:
+
+```
+  INFO    inputs.coverage: matte comp_matte_v01.######.exr: 151 of 151 picture frames (offset +1)
+  INFO    inputs.coverage: matte roto_v02.####.exr: frames 1001-1120 of 1001-1151 (offset +1); 1121-1151 without a matte frame
+  INFO    inputs.coverage: offline: frames 1009-1143 of 1001-1151 (offset +8); 1001-1008, 1144-1151 not in the offline
+```
+
+Never a WARN or FAIL for partial coverage (a matte may cover part of a shot; a short render is
+`timing.frame_count`'s finding). The comp checks run on uncovered frames without that matte.
+Off in stock profiles; on in `templates/comp_job/profile_comp_qc.yaml` and
+`templates/profiles/client_offline_colour.yaml` (`inputs.coverage: {}`).
+
+### inputs.matte_offset: are the mattes paired with the right frames?
+
+Comp mattes (`inputs: mattes:`) are paired with the render by frame number. When the
+numbering differs (a slate inserted after the comp shifts the render by one; handles), give
+each matte an `offset` (render frame = matte frame + offset; may be negative):
+
+```yaml
+inputs:
+  mattes:
+    - {folder: ../precomp/mattes, pattern: "comp_matte_v01.######.exr", channel: A, offset: 1}
+```
+
+`inputs.matte_offset` (analysis tier; off in stock profiles) checks it from the pictures: on a
+few program frames it compares the matte's edges with the render's edges for every offset
+within `search` (3) of the configured one. PASS when the configured offset wins; WARN
+(`mismatch_severity`) when another one does; INFO with the measured value when none is
+configured; INFO "not measurable" when the matte does not move (every offset scores the
+same). Cost: about 2-4 s per matte on a 4K render (6 frames read at 512 px). Parameters:
+`search` (3), `frames` (6 high / 3 fast), `width` (512), `min_margin` (0.05). The comp
+checks always use the configured offset.
+
 ---
 
 ## 11. Tuning
@@ -2155,6 +2218,41 @@ RESULT PASS (exit 0): PASS 25, SKIPPED 3
   WARN    slate.content: slate ADVERTISER 'Sample Bugrers', expected 'Sample Burgers' @ 00:59:53:01-00:59:57:23 (frames 1-143)
 RESULT FAIL (exit 2): PASS 17, SKIPPED 3, WARN 5, FAIL 10
 ```
+
+### Slates on EXR sequences (comp renders)
+
+The slate checks also run on EXR sequences. The slate is the first `frames` of the spec's
+head layout (a 1-frame slate: the first frame of the sequence; `slate.consistency` then has
+nothing to compare and is SKIPPED). The scene-linear slate frame is converted for reading:
+from the spec's `video.working_space` (default `acescg`) to Rec.709, a simple tone map and
+the BT.1886 curve, then 8-bit gray. Needs numpy (installed with the analysis tier).
+Template `templates/comp_job/slates/comp_slate.yaml` reads the common comp slate: right-aligned
+labels, left-aligned values, in the order PROJECT, SHOT NAME, VERSION, FILE NAME, FRAME RANGE,
+HANDLES, DATE, DESCRIPTION. New in templates:
+
+- `ignore_regions:` boxes (fractions of the frame) that are blanked before reading: a picture
+  thumbnail, a footer with company/email/web address, and **large bright graphics** (they
+  disturb the reader's light/dark split: dim labels next to a bright graphic were not read at
+  all until the graphic was listed). Words in these boxes are never fields.
+- `type: integer`: digits compared as numbers (`8` = `008`, `8/8` = `08 / 08`). Used for
+  VERSION, FRAME RANGE and HANDLES.
+- `expect_regex:` a pattern the value must match, with `{...}` tokens filled in as plain text,
+  e.g. FILE NAME `"{file.shot}_v{file.version}_[a-z]{2,3}"` (shot, `_v`, 3-digit version, an
+  artist suffix). Spaces, `_` and `-` count as one separator; case is ignored.
+- Tokens `{media.program_frames}` (picture frames without slate/head/tail), `{media.frames}`,
+  `{media.slate_frames}`; `{file.version}` comes from the version FOLDER name first (spec
+  `job.folder_regex`), else from the file name (`job.filename_regex`).
+- Date format `YYYY_MM_DD` (a `_` read as a space, `.` or `-` is accepted). The render date for
+  the window is the EXR `capDate` of the slate frame, else the frame file's date.
+
+A ready-to-copy job set for an EXR comp with a slate, an offline image sequence and comp
+mattes is `templates/comp_job/` (spec, job.yaml with `input:` for version folders and
+`inputs:` with offsets, profile, slate template). Every shot job sets the expected picture
+frame count (`timing.program_duration_frames`; the slate is excluded by the head layout).
+
+Verified on synthetic slates only (fictional values, 4096x2304 and 1920x1080): the clean
+slate passes, a wrong VERSION, FRAME RANGE, HANDLES, a FILE NAME of another shot and a date
+outside the window are each caught. Real comp slates: UNVERIFIED.
 
 ### Profile parameters of the slate checks
 

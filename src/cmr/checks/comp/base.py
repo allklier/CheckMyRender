@@ -163,8 +163,14 @@ class CompCheck(AnalysisCheck):
         state = self.prepare(ctx, frames, p)
         state.update(cuts=cuts, step=step)
 
+        # program range only (D7): a slate or other head/tail segment is not a comp (on a
+        # slated EXR render the slate's text and graphics read as soft/hard edges)
+        tl = ctx.timeline
+        start = tl.program_start or 0
+        stop = tl.program_end + 1 if tl.program_end is not None else None
+
         def gen():
-            for i, rgb in frames.iter(step=1 if self.temporal else step):
+            for i, rgb in frames.iter(start=start, stop=stop, step=1 if self.temporal else step):
                 lin = core.to_linear(rgb, transfer)
                 yield i, lin, (self.read_alphas(ctx, mattes, i, lin.shape[:2]) if mattes else [])
         regions = self.run_frames(gen(), state, p)

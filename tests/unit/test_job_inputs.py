@@ -41,9 +41,10 @@ def test_inputs_resolve_and_default(files):
                                   "mattes": [{"folder": "pre/mattes", "pattern": "m.####.exr"}]}))
     i = js["inputs"]
     assert i["edit"] == str(files / "edit" / "cut.edl")
-    assert i["offline"] == {"file": str(files / "off.mov"), "edit": None, "colour": "rec709"}
+    assert i["offline"] == {"file": str(files / "off.mov"), "edit": None, "colour": "rec709",
+                            "offset": None, "sequence": False}
     assert i["mattes"] == [{"folder": str(files / "pre" / "mattes"), "pattern": "m.####.exr",
-                            "channel": "A"}]
+                            "channel": "A", "offset": None}]
     ji = JobInputs.from_settings(i)
     assert ji.has("edit") and ji.has("offline") and ji.has("mattes")
     assert ji.given()["mattes"][0]["channel"] == "A"
@@ -79,9 +80,9 @@ def test_matte_pairing(files):
     seq = m.sequence()
     final_seq = type("S", (), {"first": 1002})()
     final = type("M", (), {"kind": "sequence", "sequence": final_seq})()
-    assert [MatteInput.pair(final, i, seq) for i in range(4)] == [1, 2, 3, None]
+    assert [m.pair(final, i, seq) for i in range(4)] == [1, 2, 3, None]
     movie = type("M", (), {"kind": "file", "sequence": None})()
-    assert [MatteInput.pair(movie, i, seq) for i in (0, 3, 4)] == [0, 3, None]
+    assert [m.pair(movie, i, seq) for i in (0, 3, 4)] == [0, 3, None]
 
 
 def test_edit_cuts(files):
@@ -95,3 +96,51 @@ def test_edit_cuts(files):
     assert ji.cuts(tl2) == [10, 34, 46, 70]
     with pytest.raises(Exception, match="no offline edit"):
         ji.read_edit("offline")
+
+
+@pytest.mark.smoke
+def test_offsets_resolve_and_pair(files):
+    """D38 addendum: render frame = input frame + offset (may be negative)."""
+    js = job_settings(job(files, {"offline": {"file": "off.mov", "offset": 8},
+                                  "mattes": [{"folder": "pre/mattes", "pattern": "m.####.exr",
+                                              "offset": 1}]}))
+    assert js["inputs"]["offline"]["offset"] == 8
+    ji = JobInputs.from_settings(js["inputs"])
+    m = ji.mattes[0]
+    assert m.offset == 1 and ji.given()["mattes"][0]["offset"] == 1
+    seq = m.sequence()                                   # matte 1001..1004
+    final = type("M", (), {"kind": "sequence", "sequence": type("S", (), {"first": 1000})()})()
+    # render 1000 (slate) has no matte; render 1001 = matte 1000 (absent); 1002 = matte 1001
+    assert [m.pair(final, i, seq) for i in range(6)] == [None, None, 0, 1, 2, 3]
+    neg = MatteInput(m.folder, m.pattern, offset=-2)
+    assert [neg.pair(final, i, seq) for i in (0, 1, 3)] == [1, 2, None]   # render 1000 = matte 1002
+    movie = type("M", (), {"kind": "file", "sequence": None})()
+    assert [m.pair(movie, i, seq) for i in (0, 1, 4)] == [None, 0, 3]
+
+
+def test_offset_must_be_integer(files):
+    with pytest.raises(ConfigError, match="is not of type 'integer'"):
+        job_settings(job(files, {"offline": {"file": "off.mov", "offset": 1.5}}))
+
+
+@pytest.mark.parametrize("given", ["ref/sh_ref####.jpg", "ref/sh_ref%04d.jpg", "ref/sh_ref1001.jpg",
+                                   "ref", "ref/"])
+def test_offline_image_sequence_forms(files, given):
+    """An offline may be an image sequence; numbers without a separator (`sh_ref1001.jpg`)."""
+    (files / "ref").mkdir()
+    for n in (1001, 1002, 1003):
+        (files / "ref" / f"sh_ref{n}.jpg").write_bytes(b"x")
+    off = job_settings(job(files, {"offline": {"file": given}}))["inputs"]["offline"]
+    assert off["sequence"] is True and off["offset"] is None
+    from cmr.sequence import IMAGE_EXTS, open_sequence
+    s = open_sequence(off["file"], read_headers=False, exts=IMAGE_EXTS)
+    assert (s.prefix, s.first, s.last, s.suffix) == ("sh_ref", 1001, 1003, ".jpg")
+
+
+@pytest.mark.parametrize("given,msg", [("ref/none####.jpg", "no frames matching"),
+                                       ("empty", "no image frames in folder")])
+def test_offline_image_sequence_missing(files, given, msg):
+    (files / "ref").mkdir()
+    (files / "empty").mkdir()
+    with pytest.raises(ConfigError, match=msg):
+        job_settings(job(files, {"offline": {"file": given}}))

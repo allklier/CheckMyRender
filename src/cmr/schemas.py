@@ -99,7 +99,10 @@ JOB_SCHEMA = {
                         "edit": {"type": "string", "minLength": 1},
                         # offline colour space name; default rec709 (display-referred Rec.709 /
                         # BT.1886, D36); the D36 check defines which names it understands
-                        "colour": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9_.+-]*$"}}},
+                        "colour": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9_.+-]*$"},
+                        # D38 addendum: render frame = offline frame + offset (handles, slate
+                        # inserted after the comp); may be negative; default 0
+                        "offset": {"type": "integer"}}},
                 "mattes": {
                     "type": "array", "items": {
                         "type": "object", "additionalProperties": False,
@@ -108,7 +111,9 @@ JOB_SCHEMA = {
                             "folder": {"type": "string", "minLength": 1},
                             # sequence name in the folder: name.####.exr or name.%04d.exr
                             "pattern": {"type": "string", "minLength": 1, "pattern": "^[^/]+$"},
-                            "channel": {"type": "string", "minLength": 1}}}}}},
+                            "channel": {"type": "string", "minLength": 1},
+                            # render frame = matte frame + offset (D38 addendum); default 0
+                            "offset": {"type": "integer"}}}}}},
         "deliverables": {
             "type": "object", "additionalProperties": False,
             "properties": {

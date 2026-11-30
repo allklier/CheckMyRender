@@ -13,10 +13,15 @@ gray, not ffmpeg's default for 10-bit sources (rgb48be, 16-bit PNG): on real DNx
 slates tesseract 5.5.2 misread the first line of a 16-bit PNG ('AB002' -> 'mereley', conf 19)
 and read it right from the 8-bit gray PNG of the same frame (`ffmpeg -h encoder=png` lists
 gray; 2026-10-26, 4 spots).
+EXR sequences (D27 addendum): the slate frame's file is decoded and converted from the final's
+working space to a display-referred 8-bit gray PNG (display.py); no seeking.
+Template `ignore_regions` are painted black in the OCR image (pixel_boxes; movie: ffmpeg
+`drawbox ... t=fill`), and words centred in them or in the `countdown` box are dropped.
 """
 from __future__ import annotations
 
 import logging
+import math
 import statistics
 import tempfile
 import time
@@ -26,7 +31,7 @@ from pathlib import Path
 
 from cmr import log
 from cmr.engine import Skip
-from . import ocr
+from . import display, ocr
 from .template import Template
 
 _CACHE: dict = {}
@@ -44,6 +49,23 @@ def slate_frames(timeline, split_tolerance: int = 0) -> list[int]:
     if split_tolerance:
         b = max(a + min(2, b - a), b - split_tolerance)
     return [a] if a == b else sorted({a + 1, b - 1}) if b - a >= 2 else [a, b]
+
+
+def pixel_boxes(regions: list[dict], width, height) -> list[tuple[int, int, int, int]]:
+    """Template `ignore_regions` (fractions) as pixel boxes (x, y, w, h), rounded outward.
+    These areas are painted black in the OCR image before tesseract runs (a picture thumbnail
+    or a large bright graphic moves tesseract's global threshold: on the synthetic EXR slate
+    the light-grey labels vanished next to a bright graphic band; reading words there is
+    dropped too)."""
+    if not regions or not width or not height:
+        return []
+    out = []
+    for r in regions:
+        x0, y0 = int(r.get("x0", 0) * width), int(r.get("y0", 0) * height)
+        x1, y1 = math.ceil(r.get("x1", 1) * width), math.ceil(r.get("y1", 1) * height)
+        if x1 > x0 and y1 > y0:
+            out.append((x0, y0, min(width, x1) - x0, min(height, y1) - y0))
+    return out
 
 
 def seek_args(frame: int, fps: Fraction) -> list[str]:
@@ -94,12 +116,20 @@ def read(ctx, tpl: Template, params: dict) -> SlateRead:
     segment), ocr.OCRUnavailable (no tesseract) or RuntimeError (decode/OCR failure)."""
     frames = slate_frames(ctx.timeline, params.get("split_tolerance_frames", 0))
     binary = ocr.resolve_bin(ocr.tesseract_bin(params))
-    path = Path(ctx.media.path)
+    seq = ctx.media.sequence if ctx.media.kind == "sequence" else None
+    if seq is not None:     # the slate frame's own file (the media path is a pattern)
+        n = seq.first + frames[0]
+        if n not in seq.names:
+            raise RuntimeError(f"slate frame {n} is missing from the sequence")
+        path = seq.path(n)
+    else:
+        path = Path(ctx.media.path)
     st = path.stat()
     v = ctx.media.video[0]
+    ws = display.working_space(ctx.spec)[0] if seq is not None else None
     key = (str(path.resolve()), st.st_size, st.st_mtime_ns, tuple(frames), binary,
            params.get("psm", 3), params.get("lang", "eng"), tpl.path, tpl.layout, repr(tpl.countdown),
-           repr(sorted(tpl.alias.items())))
+           repr(tpl.ignore_regions), repr(sorted(tpl.alias.items())), ws)
     if key in _CACHE:
         LOG.debug("slate read from cache (%s)", ctx.check_id)
         return _CACHE[key]
@@ -110,11 +140,21 @@ def read(ctx, tpl: Template, params: dict) -> SlateRead:
     with tempfile.TemporaryDirectory(prefix="cmr_slate_") as tmp:
         for f in frames:
             img = Path(tmp).resolve() / f"slate_{f}.png"   # macOS: /tmp -> /private/tmp (leptonica rewrites /tmp paths)
-            ffmpeg([*seek_args(f, ctx.timeline.fps), "-i", str(path), "-map", f"0:{v['index']}",
-                    "-frames:v", "1", "-pix_fmt", "gray", str(img)])
+            boxes = pixel_boxes(tpl.ignore_regions, v.get("width"), v.get("height"))
+            if seq is not None:
+                info = display.slate_png(ctx, f, img, lambda a: ffmpeg(a, ctx.ffmpeg_bin or "ffmpeg"),
+                                         boxes)
+                LOG.info("slate frame %d (number %d) converted from %s (%s) to display gray",
+                         f, info["number"], info["space"], info["space_from"])
+            else:
+                vf = ["-vf", ",".join(f"drawbox=x={x}:y={y}:w={w}:h={h}:color=black:t=fill"
+                                      for x, y, w, h in boxes)] if boxes else []
+                ffmpeg([*seek_args(f, ctx.timeline.fps), "-i", str(path), "-map", f"0:{v['index']}",
+                        "-frames:v", "1", *vf, "-pix_fmt", "gray", str(img)])
             words = ocr.run(str(img), binary, params.get("psm", 3), params.get("lang", "eng"),
                             params.get("ocr_timeout", 60))
-            words = ocr.drop_region(words, tpl.countdown, v.get("width"), v.get("height"))
+            for box in [tpl.countdown, *tpl.ignore_regions]:
+                words = ocr.drop_region(words, box, v.get("width"), v.get("height"))
             out.words.append(words)
             out.reads.append(ocr.pair(words, tpl))
             _log_read(f, words, out.reads[-1], tpl, params.get("min_confidence", 60))

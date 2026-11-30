@@ -35,6 +35,7 @@ profile_version: 1
 name: client_offline_colour
 description: Comp/conform colour against the editorial offline (analysis tier).
 checks:
+  inputs.coverage: {}         # INFO: which picture frames the offline covers (after its offset)
   offline.colour:
     severity: warn            # ALWAYS set it: a check without `severity` defaults to fail
     quality: high             # high: 8 frames per shot; fast: 3 frames per shot

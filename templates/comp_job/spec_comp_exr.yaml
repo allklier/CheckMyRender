@@ -1,0 +1,27 @@
+# =====================================================================================
+# SPEC SHEET TEMPLATE - comp delivered as an EXR sequence with a 1-frame slate
+# =====================================================================================
+# Technical facts of the job (D3: data, no rules). Fictional example values: EDIT them.
+# Render: SHOT_v008.1000-1151.exr = frame 1000 slate, 1001-1151 picture (151 frames).
+# =====================================================================================
+spec_version: 1
+job:
+  # The render's file name, a Python regex on the NAME (the frame number shows as #):
+  # shot + _v + 3-digit version. Its named groups are {file.shot}, {file.version} on the slate.
+  filename_regex: '^(?P<shot>[A-Z]{3}_\d{3}_\d{3})_v(?P<version>\d{3})\.#+\.exr$'
+  # Version FOLDERS (job.yaml `input: kind: sequence`): the folder name with the version.
+  # The slate VERSION / FILE NAME use this folder's version first.
+  folder_regex: '^[A-Z]{3}_\d{3}_\d{3}_v(?P<version>\d{3})$'
+video:
+  width: 4096
+  height: 2304
+  fps: "24"                         # used when the EXR has no framesPerSecond attribute
+  working_space: lin_sgamut3cine    # the render's colour space (offline.colour, slate OCR)
+timing:
+  timecode_mode: non-drop
+  head_layout:                      # file frame 0 = the slate, then the picture
+    - {type: slate, frames: 1}
+    - {type: program}
+  tail_layout: []
+  # REQUIRED on every shot job (catches aborted renders; profile timing.frame_count tolerance 0):
+  program_duration_frames: 151      # picture frames without the slate

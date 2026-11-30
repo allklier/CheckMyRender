@@ -219,7 +219,58 @@ sets); every value read exactly; AD-ID confidence 37-57 (< 60: a mismatch there 
 other 4 spots: no slate finding; slate.bars SKIPPED (no bars). psm 4/6/11 were no better on the
 16-bit PNG; 8-bit gray fixed it.
 
+## EXR sequences and the comp slate (D27 addendum, built 2026-11-30)
+- `slate.present`, `slate.consistency`, `slate.content` have `media_kinds = ("file",
+  "sequence")`; claims and bars stay file-only (no audio/codec claims; bars read native YUV).
+- Frames: unchanged rule (`slate_frames`); a 1-frame head segment = that frame only
+  (consistency SKIPPED "one frame"). Sequence: frame number = first + file frame; the cache
+  key uses that frame file's stat + the working space.
+- OCR image (`display.py`): `ffmpeg -i FRAME.exr -f rawvideo -pix_fmt gbrpf32le -` (planes G,
+  B, R; size checked against the display window), numpy: working space (spec
+  `video.working_space`, default acescg) `to_linear` -> `rgb_to_rgb(.., bt709)` -> Reinhard
+  `tone` -> `from_linear(bt1886)` -> BT.709 luma -> uint8, in 256-row bands; written as gray
+  PNG by ffmpeg. Display working space: values clipped as they are. Values: linear 1.0 white
+  -> 191, 0.004 -> 26, 12 -> 247 (unit test). numpy missing -> SKIPPED (install hint); unknown
+  colour name -> ERROR "configuration error". Cost at 4096x2304: ~1.2 s per check run incl.
+  tesseract (cached across the slate checks).
+- `ignore_regions` (template; boxes in fractions; `reader.pixel_boxes` rounds outward): words
+  centred inside are dropped (as for `countdown`) AND the boxes are filled before OCR: EXR path
+  with the MEDIAN gray of the rest (filling them black made tesseract read NOTHING: the
+  threshold fell below the near-black background); movie path with ffmpeg `drawbox=...:
+  color=black:t=fill` (verified on 6.1.1 by a unit test; a movie slate with a non-black
+  background would need a level: not built). Measured why: with a bright graphic band (linear
+  up to ~12) on the synthetic slate tesseract 5.5.2 read none of the dim labels (gray ~94 on
+  ~28) at 1920 and 4096 wide; with the band listed, all 11 label words at conf 94-96. Adaptive
+  tesseract thresholding (`-c thresholding_method=1|2`) was worse. Lines without a known label
+  never produced fields or noise in `pair_aligned` (unchanged).
+- Field rules: `type: integer` (compare.py: digit groups as integers, `8`=`008`, `8/8`=`8 / 8`;
+  equal only after confusable classes, e.g. `B`, = confusable INFO); `expect_regex` (pattern,
+  `{ns.key}` tokens rendered as escaped literals normalised like the read; read normalised:
+  whitespace collapsed, runs of `_`/space/`-` -> `_`; fullmatch, case-insensitive; a job
+  `slate.expect` for the field replaces the regex; `expect` + `expect_regex` both = config
+  error; mismatch message names the form and the rendered pattern; uncertain read -> uncertain
+  severity); date format `YYYY_MM_DD` (`_` may be missing or read as `.`/`-`: tesseract reads
+  `2026_11_30` as `2026 11 30` at 4K).
+- Tokens: `{media.program_frames}` (program range length), `{media.frames}`,
+  `{media.slate_frames}` (content.media_tokens); `{file.*}` = groups of
+  `deliverables.filename_regex`, else spec `job.filename_regex` on the media NAME (a sequence:
+  `SHOT_v008.####.exr`), then spec `job.folder_regex` groups on the parent folder NAME
+  override (fullmatch, NFC): so `{file.version}` is the version folder's number first, as
+  `input: kind: sequence, pick: latest` reads it (coordinator rule 2026-11-30).
+- File date (DATE window): sequence = EXR `capDate` of the slate frame ("YYYY:MM:DD ..."),
+  else that frame file's mtime (UTC).
+- Template `templates/comp_job/slates/comp_slate.yaml` (aligned; thumbnail, graphic band and
+  footer ignored; PROJECT `{job.project}`, SHOT NAME `{file.shot}`, VERSION integer
+  `{file.version}`, FILE NAME regex `{file.shot}_v{file.version}_[a-z]{2,3}`, FRAME RANGE
+  integer `{media.program_frames}`, HANDLES integer `{job.handles}`, DATE YYYY_MM_DD,
+  DESCRIPTION optional, not checked). Region coordinates match the synthetic slate; on a real
+  slate the user edits them (UNVERIFIED on real comp slates).
+- Synthetic media: `tests/slate/make_exr_slate.py` (numpy, Pillow, ffmpeg's EXR encoder,
+  `-format half -compression zip16`); tests `tests/test_slate_exr_media.py` and
+  `tests/unit/test_slate_exr.py` (tests/CLAUDE.md).
+
 ## Limits / not handled
+- EXR sequences: the 1-frame comp slate verified on synthetic slates only.
 - Two slate styles: `aligned` (right-aligned labels, left-aligned values) and `label_colon`;
   wrapped values and centred values are not read. Best-fit template auto-detection: not built
   (the template's `layout` selects the pairing).
