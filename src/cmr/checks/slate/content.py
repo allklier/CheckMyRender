@@ -2,8 +2,9 @@
 selected from the ACTUAL filename, filename parts), plus the DATE policy.
 
 Namespaces for expectations: `{job.*}`, `{row.*}`, `{file.*}` (name, stem, ext + the named
-groups of `deliverables.filename_regex`, else of the spec's `job.filename_regex`, e.g.
-`{file.version}`) and `{media.*}` (D27 addendum: `program_frames` = frames of the program
+groups of `deliverables.filename_regex`, else of the spec's `job.filename_regex`; then the
+named groups of the spec's `job.folder_regex` on the parent folder name override them, so
+`{file.version}` is the version folder's number first, as `input: pick: latest` reads it) and `{media.*}` (D27 addendum: `program_frames` = frames of the program
 range, i.e. the picture without slate/head/tail, `frames` = file frames, `slate_frames`).
 Template `expect_regex` fields are matched with compare_regex.
 
@@ -20,10 +21,12 @@ import datetime
 import os
 
 import re
+from pathlib import Path
 
 from cmr import deliverables as dl
 from cmr.engine import register
 from cmr.model import Severity
+from cmr.textnorm import nfc
 from .base import SlateCheck, schema, _SEV
 from .compare import DATE_FORMATS, compare, compare_regex, norm_regex_read, parse_date
 
@@ -83,7 +86,8 @@ class SlateContent(SlateCheck):
             sel = dl.select(cfg, job, name, ctx.params.get("tags"))   # ConfigError -> ERROR
         else:
             rx = cfg.get("filename_regex") or job.get("filename_regex")
-            sel = dl.Selection(None, None, "none", dl.file_tokens(name, rx)[0])
+            sel = dl.Selection(None, None, "none", {**dl.file_tokens(name, rx)[0],
+                                                    **folder_tokens(ctx.media, job)})
         for p in sel.problems:
             out.append(self.finding(ctx, sr, f"{p}; row fields not checked", "row", name))
         ns = {**sel.ns(job), "media": media_tokens(ctx)}
@@ -233,3 +237,18 @@ def _value(ns: dict, ref: str) -> str:
     if dl.blank(v) or isinstance(v, (dict, list)):
         raise KeyError(ref)
     return str(v)
+
+
+def folder_tokens(media, job: dict) -> dict:
+    """Named groups of the spec's `job.folder_regex` (D31 addendum, version folders) matched
+    (fullmatch) on the name of the folder holding the file or sequence; {} when not set or not
+    matching. An invalid regex is left to the input pick / filename check to report."""
+    rx = (job or {}).get("folder_regex")
+    if not rx:
+        return {}
+    folder = media.sequence.folder if media.kind == "sequence" else Path(media.path).parent
+    try:
+        m = re.fullmatch(rx, nfc(Path(folder).resolve().name))
+    except re.error:
+        return {}
+    return {k: v for k, v in (m.groupdict() if m else {}).items() if v is not None}

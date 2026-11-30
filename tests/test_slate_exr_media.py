@@ -102,3 +102,33 @@ def test_planted_error_is_caught(media, tag, defect, tmp_path):
     assert f["check_id"] == "slate.content" and f["severity"] == "FAIL"
     assert f["evidence"][0]["kind"] == field and text in f["message"], f["message"]
     assert f["frame_start"] == 0 and rc == 2
+
+
+@pytest.mark.slow
+def test_version_from_the_version_folder(media, tmp_path):
+    """With the spec's job.folder_regex (version folders, D31 addendum) the slate VERSION is
+    compared with the FOLDER's version first: the clean slate (VERSION 8, FILE NAME ..._v008_ab)
+    in a folder v007 fails on both fields, in a folder v008 passes."""
+    files, cfg = media
+    src = files[("2k", "clean")]
+    spec = yaml.safe_load((cfg / "spec.yaml").read_text())
+    spec["job"]["folder_regex"] = r"^XYZ_v(?P<version>\d{3})$"
+    (cfg / "spec_folders.yaml").write_text(yaml.safe_dump(spec))
+    job = yaml.safe_load((cfg / "job.yaml").read_text())
+    job["spec"] = "spec_folders.yaml"
+    (cfg / "job_folders.yaml").write_text(yaml.safe_dump(job))
+    out = {}
+    for v in ("007", "008"):
+        d = tmp_path / f"XYZ_v{v}"
+        d.mkdir()
+        for f in src.parent.iterdir():
+            os.link(f, d / f.name)
+        rc = main(["check", "--job", str(cfg / "job_folders.yaml"), "--report", "json", "-o",
+                   str(tmp_path / f"rep{v}"), str(d / src.name)])
+        rep = json.loads((tmp_path / f"rep{v}" / "cmr_report_latest.json").read_text())
+        out[v] = problems(rep["files"][0]["findings"])
+    got = {f["evidence"][0]["kind"]: f for f in out["007"]}
+    assert sorted(got) == ["FILE NAME", "VERSION"] and all(f["severity"] == "FAIL" for f in out["007"])
+    assert "'8', expected '007'" in got["VERSION"]["message"]
+    assert "_v007_" in got["FILE NAME"]["message"]
+    assert out["008"] == []
