@@ -17,6 +17,8 @@ CHANNEL=conda-forge                        # every conda package comes from here
 NEED_MB_SLATE=3072 NEED_MB_NOSLATE=2048 NEED_MB_UPDATE=512   # free space checks (estimates; measured 2026-10-26:
 # env ffmpeg 7.1 + tesseract 1.2 GB + ~0.56 GB package cache, --no-slate env with ffmpeg 765 MB + cache)
 NEED_MB_ADD_FFMPEG=1024   # update that adds ffmpeg to an existing env (measured ~0.7 GB, migration run)
+NEED_MB_ANALYSIS_CPU=2560 NEED_MB_ANALYSIS_CUDA=9216   # --with-analysis (D39): measured 2026-11-30 on
+# linux-64: CPU torch env +1.4 GB over the base env plus ~0.7 GB download; CUDA torch 4.4 GB download (size installed UNVERIFIED, estimate)
 NEED_MB_DEMO=512          # demo spots not created yet: Pillow + numpy (+ cache) and ~190 MB of media in the workspace
 # Miniforge is pinned: only the versioned release files have a `.sha256` next to them
 # (releases/latest/download/Miniforge3-<platform>.sh.sha256 is a 404; checked 2026-10-26)
@@ -35,6 +37,7 @@ BUNDLE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 ROOT="$HOME/cmr"                # D33: ROOT/bin = prefix + launcher, ROOT/demo = workspace, ROOT/work = user area
 PREFIX="" WORKSPACE="" BIN_DIR="$HOME/.local/bin"
 ROOT_SET=0 PREFIX_SET=0 BIN_DIR_SET=0 WORKSPACE_SET=0
+ANALYSIS=-1 ANALYSIS_TORCH=""   # -1 = not given: the previous install's choice (install-state), else off
 DRY=0 YES=0 SLATE=1 DEMO=1 WORK_ON=1 UPGRADE=0 UNINSTALL=0 BOOTSTRAP=0 OFFLINE_DIR="" USE_SYSTEM_FF=0
 STEP=0 STEPS=11
 
@@ -65,6 +68,14 @@ Options:
                       templates/starter/media and spots with planted errors in demo_spots/,
                       ~190 MB, ~10-60 s) and do not install Pillow/numpy, which only the demo
                       generator needs; demo files are created once and never overwritten
+  --with-analysis     also install the analysis tier (D39: numpy, OpenImageIO, OpenCV, PyTorch from
+                      conda-forge, and the bundled akcommon wheel) for the image-analysis checks
+                      (image.nonfinite, comp.*); ~1.4 GB more with CPU PyTorch. Remembered: a
+                      re-run keeps it; --no-analysis stops installing it (packages stay until
+                      --uninstall)
+  --analysis-torch cpu|cuda
+                      PyTorch build for --with-analysis (default: cuda when nvidia-smi is found on
+                      Linux, else cpu; cuda downloads ~4.4 GB); remembered like --with-analysis
   --use-system-ffmpeg use the system ffmpeg/ffprobe instead of the pinned 7.1.1 when it is
                       >= 5.1 with every required filter (results may differ from the tested
                       7.1.1); give it on every run, a run without it switches to 7.1.1
@@ -153,6 +164,10 @@ while [ $# -gt 0 ]; do
         --no-slate) SLATE=0;;
         --no-demo) DEMO=0;;
         --no-work) WORK_ON=0;;
+        --with-analysis) ANALYSIS=1;;
+        --no-analysis) ANALYSIS=0;;
+        --analysis-torch) [ $# -ge 2 ] || die "--analysis-torch needs cpu or cuda" "$PROG --help" 2; ANALYSIS_TORCH=$2; shift;;
+        --analysis-torch=*) ANALYSIS_TORCH=${1#*=};;
         --use-system-ffmpeg) USE_SYSTEM_FF=1;;
         --upgrade) UPGRADE=1;;
         --uninstall) UNINSTALL=1;;
@@ -252,6 +267,14 @@ if ((!BIN_DIR_SET)) && [ -n "$(old bin_dir)" ]; then
     [ -z "$(old prefix)" ] && [ "$ob" = "$PREFIX" ] || BIN_DIR=$ob
 fi
 ((WORKSPACE_SET)) || [ -z "$(old workspace)" ] || WORKSPACE=$(rebase "$(old workspace)")
+# analysis tier (D39): remembered in install-state like the workspace
+[ "$ANALYSIS" = -1 ] && { [ "$(old analysis)" = 1 ] && ANALYSIS=1 || ANALYSIS=0; }
+[ -n "$ANALYSIS_TORCH" ] || ANALYSIS_TORCH=$(old analysis_torch)
+if [ -z "$ANALYSIS_TORCH" ]; then
+    ANALYSIS_TORCH=cpu
+    [ "$(uname -s)" = Linux ] && command -v nvidia-smi >/dev/null 2>&1 && ANALYSIS_TORCH=cuda
+fi
+case $ANALYSIS_TORCH in cpu|cuda) ;; *) die "--analysis-torch must be cpu or cuda, not '$ANALYSIS_TORCH'" "$PROG --help" 2;; esac
 if ((!ROOT_SET)) && [ -f "$STATE" ] && grep -q '^work=' "$STATE"; then WORK=$(rebase "$(old work)"); fi
 LAUNCHER="$PREFIX/cmr"           # the real launcher always lives in the prefix (D33)
 LINK="$BIN_DIR/cmr"              # PATH link to it (none when the link folder is the prefix)
@@ -312,6 +335,17 @@ if ! (cd "$BUNDLE" && "${SHA256[@]}" -c --quiet SHA256SUMS) >>"$LOG" 2>&1; then
     die "bundle checksum mismatch (SHA256SUMS): the download is damaged or was changed" "download the bundle again" 1
 fi
 say "  Bundle: cmr $VERSION, checksums ok ($(basename "$WHEEL"))"
+AKWHEEL=""   # analysis tier: the pinned akcommon wheel (vendor/, listed in SHA256SUMS and akcommon.pin)
+if ((ANALYSIS)); then
+    for w in "$BUNDLE"/vendor/akcommon-*.whl; do [ -f "$w" ] && AKWHEEL=$w; done
+    [ -n "$AKWHEEL" ] && [ -f "$BUNDLE/vendor/akcommon.pin" ] \
+        || die "this bundle has no akcommon wheel (vendor/): it cannot install the analysis tier" \
+               "use a bundle built with the analysis tier, or run without --with-analysis" 1
+    pin=$(sed -n 's/^sha256=//p' "$BUNDLE/vendor/akcommon.pin")
+    [ "$("${SHA256[@]}" "$AKWHEEL" | awk '{print $1}')" = "$pin" ] \
+        || die "the akcommon wheel does not match vendor/akcommon.pin" "download the bundle again" 1
+    say "  Analysis tier: $(basename "$AKWHEEL") (pinned), PyTorch $ANALYSIS_TORCH"
+fi
 
 if [ -e "$PREFIX" ] && [ ! -f "$PREFIX/$PREFIX_MARK" ] && [ -n "$(ls -A "$PREFIX" 2>/dev/null)" ]; then
     die "$PREFIX exists, is not empty and was not created by this installer" \
@@ -366,13 +400,16 @@ need=$NEED_MB_NOSLATE; ((SLATE)) && need=$NEED_MB_SLATE
 DEMO_LIST="$WORKSPACE/.cmr-demo-files"
 DEMO_TODO=0; ((DEMO)) && [ ! -f "$DEMO_LIST" ] && DEMO_TODO=1
 ((DEMO_TODO)) && need=$((need + NEED_MB_DEMO))
+if ((ANALYSIS)) && ! ls "$ENV/conda-meta/py-openimageio"-[0-9]*.json >/dev/null 2>&1; then
+    [ "$ANALYSIS_TORCH" = cuda ] && need=$((need + NEED_MB_ANALYSIS_CUDA)) || need=$((need + NEED_MB_ANALYSIS_CPU))
+fi
 d=$PREFIX; while [ ! -d "$d" ]; do d=$(dirname "$d"); done
 avail=$(df -Pk "$d" 2>/dev/null | awk 'NR==2 {print int($4/1024)}')
 [ -n "$avail" ] || die "cannot read the free disk space of $d (df failed)" "check that $d is a mounted file system" 1
 log INFO "free space $avail MB on the file system of $d, need $need MB"
 if [ "$avail" -lt "$need" ]; then
     die "not enough free disk space: $avail MB free on the file system of $d, about $need MB needed" \
-        "free some space, choose another disk with --prefix DIR$( ((SLATE)) && printf ', or skip the slate OCR (~0.9 GB with the conda package cache) with --no-slate')$( ((DEMO_TODO)) && printf ', or skip the demo spots with --no-demo')" 1
+        "free some space, choose another disk with --prefix DIR$( ((SLATE)) && printf ', or skip the slate OCR (~0.9 GB with the conda package cache) with --no-slate')$( ((DEMO_TODO)) && printf ', or skip the demo spots with --no-demo')$( ((ANALYSIS)) && [ "$ANALYSIS_TORCH" = cuda ] && printf ', or use the CPU PyTorch build with --analysis-torch cpu')" 1
 fi
 say "  Disk: $avail MB free, about $need MB needed"
 
@@ -546,12 +583,18 @@ while IFS= read -r line; do
         *"# cmr:ffmpeg"*) [ "$FF_MODE" = env ] || continue;;
         *"# cmr:slate"*)  ((SLATE)) || continue;;
         *"# cmr:demo"*)   ((DEMO)) || continue;;
+        *"# cmr:analysis"*) ((ANALYSIS)) || continue
+            # conda-forge pytorch builds are named cpu_* / cuda*_* on linux-64 (conda search,
+            # 2026-11-30); macOS builds are not split that way: no build selector there
+            [ "${spec%%=*}" = pytorch ] && [ "$OS" = Linux ] && spec="pytorch=*=${ANALYSIS_TORCH}*";;
     esac
-    SPECS+=("$spec")
+    dup=0; for x in ${SPECS[@]+"${SPECS[@]}"}; do [ "${x%%=*}" = "${spec%%=*}" ] && dup=1; done
+    ((dup)) || SPECS+=("$spec")
 done < <(sed -n '/^dependencies:/,$p' "$BUNDLE/environment.yml")
 say "  Packages ($CHANNEL only): ${SPECS[*]-}"
 ((SLATE)) || say "  Slate OCR skipped (--no-slate): no tesseract; slate checks will report ERROR"
 ((DEMO)) || say "  Demo spots skipped (--no-demo): no Pillow/numpy"
+((ANALYSIS)) || say "  Analysis tier not installed (--with-analysis adds it)"
 has_pkg() { ls "$ENV/conda-meta/$1"-[0-9]*.json >/dev/null 2>&1; }   # conda's record of an installed package
 channel_args() { printf '%s\n' --override-channels -c "$CHANNEL"; }   # offline hook: --offline -c file://DIR
 CH=()
@@ -567,6 +610,7 @@ else
     ((SLATE)) && [ ! -x "$ENV/bin/tesseract" ] && missing=1
     [ "$FF_MODE" = env ] && { [ ! -x "$ENV/bin/ffmpeg" ] || [ ! -x "$ENV/bin/ffprobe" ]; } && missing=1
     ((DEMO)) && { ! has_pkg pillow || ! has_pkg numpy; } && missing=1   # demo turned on / older install
+    ((ANALYSIS)) && { ! has_pkg py-openimageio || ! has_pkg pytorch; } && missing=1   # tier turned on
     if [ "$MODE" = same ] && ((!missing)); then
         say "  Environment is up to date (nothing to add)"
     else
@@ -586,6 +630,16 @@ else
         || die "pip could not install $(basename "$WHEEL") into $ENV" "see the log" 1
     pyrun -m pip check || die "dependency check failed (pip check)" "see the log; run again with --upgrade" 1
     ((DRY)) || say "  cmr installed from $(basename "$WHEEL") (sha256 verified, no PyPI access)"
+fi
+if ((ANALYSIS)); then   # akcommon (D39): the pinned wheel, never from PyPI
+    akv=$(basename "$AKWHEEL" | sed 's/^akcommon-\([^-]*\)-.*/\1/')
+    if [ "$MODE" = same ] && ls -d "$ENV"/lib/python*/site-packages/akcommon-"$akv".dist-info >/dev/null 2>&1; then
+        say "  akcommon $akv already installed"
+    else
+        pyrun -m pip install --no-deps --no-index --force-reinstall "$AKWHEEL" \
+            || die "pip could not install $(basename "$AKWHEEL") into $ENV" "see the log" 1
+        ((DRY)) || say "  akcommon $akv installed from $(basename "$AKWHEEL") (pinned, sha256 verified)"
+    fi
 fi
 if [ -n "$MOVE_BAK" ]; then   # the fresh env works: the stale copies go
     trap - EXIT; MOVE_BAK=""
@@ -785,8 +839,8 @@ fi
 # --- state ----------------------------------------------------------------------------------
 act "write $STATE"
 if ((!DRY)); then
-    printf 'version=%s\nffmpeg_mode=%s\nffmpeg=%s\nslate=%s\ndemo=%s\nprefix=%s\nroot=%s\nworkspace=%s\nwork=%s\nbin_dir=%s\nconda=%s\ninstalled=%s\n' \
-        "$VERSION" "$FF_MODE" "$FF_PATH" "$SLATE" "$DEMO" "$PREFIX" "$( ((L_ROOTED)) && printf '%s' "$ROOT")" "$WORKSPACE" "$WORK" "$BIN_DIR" "$CONDA" "$(date '+%Y-%m-%d %H:%M:%S')" >"$STATE"
+    printf 'version=%s\nffmpeg_mode=%s\nffmpeg=%s\nslate=%s\ndemo=%s\nanalysis=%s\nanalysis_torch=%s\nprefix=%s\nroot=%s\nworkspace=%s\nwork=%s\nbin_dir=%s\nconda=%s\ninstalled=%s\n' \
+        "$VERSION" "$FF_MODE" "$FF_PATH" "$SLATE" "$DEMO" "$ANALYSIS" "$ANALYSIS_TORCH" "$PREFIX" "$( ((L_ROOTED)) && printf '%s' "$ROOT")" "$WORKSPACE" "$WORK" "$BIN_DIR" "$CONDA" "$(date '+%Y-%m-%d %H:%M:%S')" >"$STATE"
 fi
 
 # --- 9. verify ------------------------------------------------------------------------------
@@ -805,6 +859,11 @@ else
     printf '%s\n' "$out" >>"$LOG"
     printf '%s\n' "$out" | sed 's/^/    /'
     [ $rc -eq 0 ] || die "cmr doctor reports problems (exit $rc)" "see the lines above; run again with --upgrade" 1
+    if ((ANALYSIS)); then
+        grep -q "^analysis tier: available" <<<"$out" \
+            || die "the analysis tier does not import (see 'analysis tier:' above)" "see the log; run again with --upgrade" 1
+        say "  Analysis tier ok"
+    fi
     if ((SLATE)); then
         tv=$("$ENV/bin/tesseract" --version 2>&1 | head -1)
         log INFO "tesseract: $tv"

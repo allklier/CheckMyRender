@@ -15,6 +15,12 @@
 #                 conflict, so older installs had a separate <prefix>/ffmpeg-env; install.sh
 #                 migrates those).
 #   # cmr:slate   only without --no-slate (tesseract for the slate OCR checks, D27)
+#   # cmr:analysis only with --with-analysis (D39: image-analysis checks; numpy is listed for
+#                 the demo too and installed once). pytorch gets a build selector on Linux:
+#                 pytorch=*=cpu* or pytorch=*=cuda* (--analysis-torch). Solved together with the
+#                 pins above on linux-64 (2026-11-30): py-openimageio 2.5.18, py-opencv 4.12.0
+#                 (headless), pytorch 2.8.0 (cpu_mkl / cuda129), numpy 2.5.5 - the ffmpeg 7.1.1
+#                 pin holds these below the newest releases (OpenImageIO 3.2, OpenCV 5.1).
 #   # cmr:demo    only without --no-demo (Pillow + numpy for the bundled demo spot generator,
 #                 run once at install time; cmr itself does not import them)
 # Untagged lines are always installed. PyYAML and jsonschema come from conda-forge so the cmr
@@ -35,3 +41,7 @@ dependencies:
   - leptonica=1.87    # cmr:slate  (tesseract's image library, pinned with it)
   - pillow            # cmr:demo   (demo spot generator demo/make_spot.py; not used by cmr itself)
   - numpy             # cmr:demo
+  - numpy             # cmr:analysis
+  - py-openimageio    # cmr:analysis  (EXR frames as numpy arrays)
+  - py-opencv         # cmr:analysis
+  - pytorch           # cmr:analysis  (build chosen by install.sh: cpu or cuda)
