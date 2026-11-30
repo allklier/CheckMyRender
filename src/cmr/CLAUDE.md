@@ -345,6 +345,72 @@ class DarkFringe(AnalysisCheck):
   `${spec.audio.codec}` etc.). `config._lazy_params` imports engine late (engine imports config).
 - Known limits: a render still being written is picked like any other file (no size/mtime
   stability test); the glob is case-sensitive (also on case-insensitive APFS); one file per run.
+- **Version folders (D31 addendum; built 2026-11-30, agent/sandbox-versions).** Job file
+  `input: {..., kind: file|sequence}` (`JOB_SCHEMA`; `job_settings` copies `kind` only when
+  given, default = files). `kind: sequence` -> `config._pick_version_folder`: candidates =
+  SUBFOLDERS (`is_dir`, not `.`-prefixed, glob on the NFC name); version = group `version` of
+  the spec's NEW key `job.folder_regex` (`SPEC_SCHEMA`; fullmatch on the folder name; missing /
+  no group / invalid = ConfigError, example `^SHOT_v(?P<version>\d+)$`). A candidate counts only
+  when `sequence.open_sequence(folder, read_headers=False)` finds exactly one EXR sequence
+  (else notice with the SequenceError text: empty folder, several sequences). Agreement: when
+  `job.filename_regex` has a `version` group and fullmatches the sequence's display name
+  (`SHOT_v008.####.exr`, the name the filename check sees), a different number = WARN notice,
+  the folder number still decides (decision: the folder is what was published; the filename
+  check reports the frames' names). Duplicate version = ConfigError "several folders have the
+  same version number". Result dict as for files plus `kind: "sequence"` and `sequence`
+  (display pattern); `path` = the folder (open_media takes a folder). Report: `input.kind` and
+  `input.sequence` only for sequences (optional properties, schema version unchanged at 1.6);
+  console `INPUT FOLDER/PATTERN (version N, highest of K version folders matching
+  job.folder_regex) ...`. Tests: `tests/unit/test_job_input_folders.py`.
+
+## Protected read-only roots (D40; built 2026-11-30) - `protect.py`, launcher in installer/install.sh
+- **Configuration per install**: `<prefix>/protect.conf` (= the launcher folder, next to `env/`),
+  written only by `install.sh --protect PATH` / `--no-protect`: comment lines `#`, then one
+  absolute path per line (no trimming; a non-absolute line = refuse). `$CMR_PROTECT`
+  (colon-separated) ADDS roots (tests, ad-hoc) and can never remove configured ones; there is
+  deliberately no env var that points cmr at another protect.conf. Python finds the file from
+  `sys.prefix` (`<prefix>/env`) when `<prefix>/.cmr-install-prefix` exists, so a direct
+  `env/bin/python -m cmr` sees it too; a development checkout has none.
+- **Launcher** (POSIX sh): with any root it runs `bwrap --dev-bind / / --ro-bind R R ... --
+  "$CMR_ENV/bin/python" -I -m cmr ARGS` with `R` = `cd -P ROOT && pwd -P` of every root that
+  exists (the resolved path also covers access through a symlink alias; a missing root is not
+  bound); first a probe `bwrap ... -- /bin/sh -c :` so a sandbox that cannot start gives the
+  refusal (exit 3) and never bwrap's own exit 1 (= WARN for scripts). Refusals (stderr `cmr:
+  refusing to run: <reason>. Protected read-only roots are configured (...)`, exit 3): not
+  Linux (`uname -s`), no `bwrap` on PATH, a relative root, the probe fails. Sets
+  `CMR_SANDBOX=bwrap`. Environment, HOME, cwd, /tmp, /dev (GPU) are the host's (dev-bind of /).
+  bwrap options used: `--dev-bind SRC DEST`, `--ro-bind SRC DEST` (`bwrap --help`, bubblewrap
+  0.9.0 on the dev machine; the main thread verified the same two on 0.6.3 on the Rocky
+  workstation).
+- **Python side** (`cli.main`, before `log.setup`): `protect.configured_roots()`; the log file
+  path inside a root = exit 3. After log setup `protect.status()`: every EXISTING root must be
+  read-only (`os.statvfs(real).f_flag & os.ST_RDONLY`) and every mount point at or below it in
+  `/proc/self/mountinfo` must be read-only judged by `os.statvfs(mountpoint)` (mountinfo also
+  lists the hidden rw copies that `--dev-bind / /` leaves UNDER the ro bind at the same path,
+  verified in an `unshare -rm` simulation, so the line's own `ro`/`rw` field is not used).
+  Problems = refuse (exit 3, all commands except `doctor`, which shows `sandbox: REFUSED` and
+  exits 3). `CMR_DEV_ALLOW_UNSANDBOXED=1` turns the refusal into a stderr WARNING + log
+  WARNING: tests only. Missing roots: log INFO only.
+- **Output guard** `protect.guard_output(path, what, roots)` (abspath AND realpath of the
+  target against given AND resolved root): `cmr check` report folder (only with `--report
+  json`; default `.` = cwd), every enabled check's `matte_out` param (after profile
+  resolution, before any media is opened), `cmr waive` `-o` / job waiver file, `cmr logs
+  collect -o`, the log file. `ProtectError` subclasses `ConfigError` (message `<what> <path> is
+  inside the protected (read-only) root <root>: cmr never writes there; choose a folder outside it`).
+- **Doctor** lines: `protected roots: none configured; sandbox: not configured`, or per root
+  `protected root: GIVEN[ (-> REAL)] [install|$CMR_PROTECT]: read-only | missing (offline?):
+  nothing to protect there now | WRITABLE | WRITABLE mounts below: ...`, then `sandbox: active
+  (bwrap; N of M root(s) present)` / `sandbox: REFUSED - ...`.
+- **Known limit (measured, `unshare -rm` + `mount --make-rshared`):** a mount that appears below
+  a protected root AFTER the sandbox started propagates into it WRITABLE (bwrap makes the tree a
+  slave; new host mounts are copied in with their own flags). cmr detects it only at start
+  (status check); a remount during a long run is not caught. Options not built: re-check
+  after each file, or a private mount namespace (needs util-linux unshare >= 2.38
+  `--map-current-user`; Rocky 9 has 2.37). Stated in the USERGUIDE.
+- Tests: `tests/unit/test_protect.py` (conf/env parsing, mountinfo + statvfs, refusal and
+  override, guard incl. symlinks, every cli guard, doctor, real bwrap: EROFS inside, doctor
+  `active`, REFUSED outside); launcher in `tests/installer/test_installer.py` (fake `bwrap`
+  in tests/installer/fakes records argv; real bwrap test with local temp folders only).
 
 ## Packaging, report files, `--quality` (report schema 1.3)
 - pyproject has an explicit `[build-system]` (setuptools>=61, `setuptools.build_meta`); the

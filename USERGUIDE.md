@@ -712,6 +712,38 @@ job:
 - Not handled: a render that is still being written. cmr picks the highest version even when
   the render app has not finished it; start the check when the render is done.
 
+**Version folders (image sequences).** When every version is a FOLDER holding one EXR
+sequence (`FULL/SHOT_v003/SHOT_v003.####.exr`, `FULL/SHOT_v008/...`), add `kind: sequence`:
+
+```
+input:
+  folder: /Volumes/SHARE/1234_Example/FULL
+  pattern: "SHOT_v*"             # which SUBFOLDERS are candidates (a name glob)
+  kind: sequence                 # candidates are folders, each with one image sequence
+  pick: latest
+```
+
+and in the spec sheet (or the job file's `job:` section) the folder naming convention:
+
+```
+job:
+  folder_regex: '^SHOT_v(?P<version>\d{3})$'                 # the version comes from the FOLDER name
+  filename_regex: '^SHOT_v(?P<version>\d{3})\.#+\.exr$'    # optional: the frames' names (checked by the filename check)
+```
+
+- latest = the highest `version` of `job.folder_regex` (a number, not the folder date). The
+  picked folder is checked as one sequence (as `cmr check FULL/SHOT_v008` would).
+- NOTICEs (run at least WARN, never skipped silently): a folder that does not match
+  `job.folder_regex`; a folder without frames (a render not there yet) or with several
+  sequences; a folder whose frames carry another version than the folder (`SHOT_v008` holding
+  `SHOT_v007.####.exr`, when `job.filename_regex` has a `version` group too: the folder number
+  still decides).
+- Config errors (exit 3) as for files: no `job.folder_regex` or no `version` group in it, no
+  usable folder (the error lists what the pattern found), two folders with the same version.
+- Files and dot-folders in `folder` are ignored. The console shows
+  `INPUT SHOT_v008/SHOT_v008.####.exr (version 8, highest of 2 version folders matching job.folder_regex) ...`;
+  the JSON `input` block has `kind: sequence` and `sequence` (the picked folder's pattern).
+
 A job without a slate only needs the first lines, e.g. `job_version`, `spec`, `profile`,
 `waivers`, `output`, `job: {id: ...}`. Examples: `templates/starter/job.yaml` (unedited
 demo; `templates/starter/job_no_slate.yaml` is a job without a slate), `templates/slate/job.yaml` (commented), `examples/spot_xr/`. See also
@@ -2567,6 +2599,54 @@ builds and are never compared). Not yet verified: a LaunchAgent run end to end.
 If ~/.local/bin is not on your PATH the installer says so; add
 `export PATH="$HOME/.local/bin:$PATH"` to ~/.bashrc, or call ~/.local/bin/cmr by its full path.
 No `conda activate` is needed, also not in scripts or cron (verified with `env -i`). On macOS the launcher also sets TMPDIR to your per-user temp folder when it is unset (cron, launchd), because tesseract there cannot read files under /tmp; do not set `TMPDIR=/tmp` yourself.
+
+### Protected read-only folders (`--protect`)
+
+On a machine where shot media lives on synced storage (e.g. a LucidLink or other cloud-synced
+mount, where anything written or deleted also changes for another company), name those
+folders when installing:
+
+    cmr-<version>/install.sh --protect /Volumes/SHARE --protect /media/OTHER
+
+From then on `cmr` always runs inside a bubblewrap sandbox in which these folders are
+READ-ONLY, enforced by the Linux kernel: neither cmr nor ffmpeg nor anything else it starts can
+write, rename or delete anything there (a write fails with "Read-only file system"). Reading
+works as before, the GPU too. A folder given through a symlink is protected at the place it
+points to as well.
+
+- Remembered: a re-run or update keeps the list (`~/cmr/bin/protect.conf`; do not edit it). A
+  later `--protect PATH` ADDS a folder; `--no-protect` clears the list (`--no-protect
+  --protect PATH` replaces it).
+- A folder that does not exist (mount offline) is allowed: there is nothing to protect then;
+  `cmr doctor` shows it as missing.
+- Needs bubblewrap (`bwrap`, Rocky/RHEL package `bubblewrap`, installed by an administrator)
+  and unprivileged user namespaces. The installer tests the sandbox first and stops (nothing
+  changed) if it does not work. Linux only: on macOS `--protect` is refused.
+- FAIL CLOSED: when protected folders are configured and the sandbox cannot start (bwrap
+  removed, user namespaces switched off), cmr refuses to run (exit 3) with the reason; it never
+  falls back to running unprotected. Starting the environment's Python directly (not through
+  `~/cmr/bin/cmr`) is refused too.
+- cmr also refuses, before doing anything (exit 3), to write its own output into a protected
+  folder: the report folder (`-o`, the job's `output`, or the current folder when you run
+  `cmr check --report json` inside a protected folder), the waiver file (`cmr waive -o`, the
+  job's waiver file), red-matte folders (`matte_out` of the comp checks), the log file and a
+  support bundle. Keep jobs, reports and waivers in `~/cmr/work` (or any folder outside).
+- `CMR_PROTECT=/path1:/path2 cmr ...` adds folders for one run (it can never remove configured
+  ones).
+- Known limit: a mount that appears INSIDE a protected folder after cmr started (e.g. the share
+  reconnects during a long run) is not read-only for that run. cmr checks this when it starts
+  and refuses then, so start checks when the share is mounted.
+
+`cmr doctor` shows the state:
+
+```
+protected root: /Volumes/SHARE (-> /media/SHARE) [install]: read-only
+protected root: /media/OTHER [install]: missing (offline?): nothing to protect there now
+sandbox: active (bwrap; 1 of 2 root(s) present)
+```
+
+(`protected roots: none configured; sandbox: not configured` without `--protect`; `sandbox:
+REFUSED ...` and `PROBLEMS FOUND` when cmr was started outside its sandbox.)
 
 Other options: `--root DIR` (the cmr folder), `--prefix DIR` (the bin folder somewhere else),
 `--upgrade` (refresh packages and reinstall cmr), `--uninstall` (asks; removes ~/cmr/bin and the
