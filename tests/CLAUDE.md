@@ -229,6 +229,12 @@ clean folder exit 0, FILE argument wins + mismatch WARN text, no conforming file
   the tier (numpy + OpenImageIO / akcommon; skipped cleanly without): EXR values as stored, gaps,
   data window placement, movie read(i) == iter, fast step 5, image.nonfinite, a matte input reaching
   a check + report 1.6 `inputs.used`.
+- offline.colour (D36; detail src/cmr/checks/offline/CLAUDE.md): `tests/unit/test_offline_colour.py`
+  (numpy only; vocabulary, transfer reference points, matrices pinned from colour-science,
+  robust fit, neighbour rule, naming vs exposure/balance), `tests/test_offline_colour_media.py`
+  (slow ~11 s, full tier: 4 synthetic shots, EDL cut points, a confused shot flagged + named,
+  bad colour name = ERROR). Surrogate validation (not a test): `tests/offline/make_surrogate.py
+  OUTDIR --slog3 CLIP --rec709 CLIP --log3g10 CLIP` (stock clips by path, refuses a checkout).
 - Tier env for tests: a conda env with python 3.12, pyyaml, jsonschema, pytest, ffmpeg 7.1.1,
   py-openimageio, py-opencv, pytorch cpu + the akcommon wheel; run with `PYTHONNOUSERSITE=1
   PYTHONPATH=src <env>/bin/python -m pytest` (a user site numpy otherwise leaks in). Put
