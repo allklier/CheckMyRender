@@ -117,11 +117,9 @@ surrogate builder
 - torch runs single-threaded (torch 2.8 conda CPU build hit an INTERNAL ASSERT in boolean
   indexing inside akcommon's residual masks on 2 of 8 runs with more threads); a failing shot
   is SKIPPED ("analysis failed ... details in the log"), never the whole check.
-- OpenCV 4 stand-in (`ecc_compat`): akcommon v0.1.1 `align.solve.ecc_refine` calls
-  `cv2.findTransformECCWithMask` (OpenCV 5 only; cmr's env has 4.12, whose
-  `findTransformECC` mask is in INPUT coordinates). cmr installs a stand-in that warps the
-  template mask with the warm-start warp. Remove once akcommon supports OpenCV 4. Recorded in
-  the summary (`transform` block: `ecc_compat`).
+- Needs akcommon >= 0.1.2 (installer pin): v0.1.1 alignment called the OpenCV-5-only
+  `cv2.findTransformECCWithMask` and failed on cmr's OpenCV 4.12; cmr carried a stand-in
+  (`ecc_compat`) until 0.1.2 fixed it upstream (removed 2026-11-30).
 
 ## Validation on the surrogate (2026-11-30)
 Builder `tests/offline/make_surrogate.py`: 7 shots from three cleared stock clips (S-Log3/

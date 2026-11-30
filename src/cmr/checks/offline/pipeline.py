@@ -56,38 +56,6 @@ class ShotResult:
     samples: int = 0
 
 
-# --- OpenCV < 5 compatibility -------------------------------------------------------------
-def ecc_compat() -> bool:
-    """akcommon v0.1.1 align (solve.py:176, `ecc_refine`) calls cv2.findTransformECCWithMask(
-    template, input, templateMask, inputMask, warp, motion, criteria, gaussFiltSize), which
-    OpenCV 4.12 (the version cmr's conda env pins) does not have: it only has findTransformECC(
-    template, input, warp, motion, criteria, inputMask, gaussFiltSize) whose mask is in INPUT
-    coordinates (`help(cv2.findTransformECC)` on 4.12.0). When the function is missing, install
-    a stand-in that maps the template (record) mask into input coordinates with the warm-start
-    warp (ECC's warp maps template points to input points; cv2.warpAffine without
-    WARP_INVERSE_MAP computes dst(x') = src(W^-1 x')) and passes it as inputMask. Approximate (the
-    mask follows the start estimate, not each iteration); holdouts carry a margin. Remove when
-    akcommon supports OpenCV 4 (akcommon candidate). Returns True when the stand-in is active."""
-    import cv2
-    if hasattr(cv2, "findTransformECCWithMask"):
-        return False
-
-    def find_ecc_with_mask(template, inp, template_mask, input_mask, warp, motion, criteria,
-                           gauss=5):
-        h, w = inp.shape[:2]
-        mask = input_mask
-        if template_mask is not None:
-            m = cv2.warpAffine(template_mask, np.asarray(warp, np.float32)[:2], (w, h),
-                               flags=cv2.INTER_NEAREST, borderMode=cv2.BORDER_CONSTANT,
-                               borderValue=0)
-            mask = m if mask is None else cv2.bitwise_and(m, mask)
-        return cv2.findTransformECC(template, inp, warp, motion, criteria, mask, gauss)
-
-    cv2.findTransformECCWithMask = find_ecc_with_mask
-    LOG.info("OpenCV %s has no findTransformECCWithMask: using cmr's stand-in", cv2.__version__)
-    return True
-
-
 # --- frames --------------------------------------------------------------------------------
 def _reader(path, width, start, count, ffmpeg, ffprobe):
     from akcommon.editorial import decode
@@ -343,13 +311,12 @@ def run(ctx, frames, st: Settings) -> dict:
     # indexing (TensorAdvancedIndexing.cpp, thread_count_nonzero) inside akcommon's residual
     # masks on 2 of 8 surrogate runs with more threads; torch's share of the run is small
     torch.set_num_threads(1)
-    compat = ecc_compat()
     transform = cs.Transform(st.final_space, st.offline_space)
     off = ctx.inputs.offline
     off_path = off["file"]
     tl = ctx.timeline
     out: dict = {"transform": {"final": st.final_space.name, "final_from": st.final_space_source,
-                               "offline": st.offline_space.name}, "ecc_compat": compat}
+                               "offline": st.offline_space.name}}
     with log.phase(LOG, "offline stringout"):
         res = stringout(off_path, ctx.ffmpeg_bin, ctx.ffprobe_bin, ctx.threads)
     n_off = int(res["frames"])

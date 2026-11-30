@@ -1459,7 +1459,7 @@ def test_analysis_doctor_failure_stops(rig):
 def test_build_rejects_unpinned_akcommon_wheel(tmp_path):
     if not _can_build():
         pytest.skip(f"{SYS_PY} cannot build wheels")
-    w = tmp_path / "akcommon-0.1.1-py3-none-any.whl"
+    w = tmp_path / "akcommon-0.1.2-py3-none-any.whl"
     w.write_bytes(b"not the pinned build")
     p = subprocess.run([BASH, str(INST / "build_bundle.sh"), "-o", str(tmp_path / "o"), "--python",
                         SYS_PY, "--akcommon-wheel", str(w)], capture_output=True, text=True,
