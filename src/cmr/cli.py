@@ -42,7 +42,7 @@ from pathlib import Path
 
 import yaml
 
-from . import __version__, analysis, engine, log, runmode, waivers
+from . import __version__, analysis, engine, log, protect, runmode, waivers
 from .config import (JOB_FILE, ConfigError, MissingSpecKey, build_spec, find_job, is_disabled,
                      job_settings, list_profiles, load_profile_raw, pick_input, resolve_profile)
 from .inputs import JobInputs
@@ -131,6 +131,23 @@ def _log_profile(profile: dict) -> None:
                   cfg.get("max_findings", "-"), params)
 
 
+def _roots(a) -> list:
+    """Protected roots of this run (D40; main() reads them once)."""
+    if getattr(a, "protected", None) is None:
+        a.protected = protect.configured_roots()
+    return a.protected
+
+
+def _log_protect(st: dict) -> None:
+    for r in st["roots"]:
+        LOG.info("protected root %s (%s): %s%s", log.redact("path", r["given"]), r["source"],
+                 "read-only" if r["read_only"] else "MISSING (offline?): nothing to protect there"
+                 if not r["exists"] else "WRITABLE",
+                 f"; writable mounts below: {len(r['writable_mounts'])}" if r["writable_mounts"] else "")
+    LOG.info("sandbox: %s; %d protected root(s), %d problem(s)", st["sandbox"] or "none",
+             len(st["roots"]), len(st["problems"]))
+
+
 def _job(a) -> dict | None:
     """job_settings() of the run's job file (D31: --job, --job-dir, else ./job.yaml unless
     --no-job), or None. ConfigError for an explicit job file that is missing or invalid."""
@@ -203,6 +220,11 @@ def cmd_check(a) -> int:
         print(f"error: {problem}", file=sys.stderr)
         return EXIT_ERROR
     job_path = js["path"] if js else None
+    try:   # D40: never write into a protected root
+        if a.report == "json":
+            protect.guard_output(a.output or ".", "the report folder", _roots(a))
+    except protect.ProtectError as e:
+        return _config_error(e)
     if js and not (a.job or a.job_dir):
         print(f"job file: {job_path}" + (f" (job {js['id']})" if js["id"] else ""), file=sys.stderr)
     filters = None
@@ -226,6 +248,9 @@ def cmd_check(a) -> int:
             spec_sha = inputs["spec"]["sha256"]
             profile, shas = resolve_profile(a.profile, spec)
             check_profile(profile, substituted=True)
+            for cid, cfg in (profile.get("checks") or {}).items():   # D40: red-matte folders
+                if isinstance(cfg, dict) and not is_disabled(cfg) and cfg.get("matte_out"):
+                    protect.guard_output(cfg["matte_out"], f"{cid} matte_out folder", _roots(a))
             sel = pick_job_input(a, js, spec)
     except ConfigError as e:
         return _config_error(e, a.spec, job_path)
@@ -346,6 +371,7 @@ def _waive_job(a) -> dict | None:
     if a.output is None:
         a.output = js["waivers"] if js else "waivers.yaml"
     a.stamp = waivers.ANY_JOB if a.any_job else (js["id"] if js else None)
+    protect.guard_output(a.output, "the waiver file", _roots(a))   # D40
     return js
 
 
@@ -561,6 +587,7 @@ def cmd_doctor(a) -> int:
         print(f"plugin {mod}: IMPORT ERROR {err}")
         ok = False
     print(f"log: {log.log_path(getattr(a, 'log_file', None))}")
+    ok &= _doctor_protect(a)
     jf = Path.cwd() / JOB_FILE    # D31: an invalid job.yaml here is a doctor problem (a run would fail)
     if not jf.is_file():
         print(f"{JOB_FILE} in the current folder: none")
@@ -574,6 +601,37 @@ def cmd_doctor(a) -> int:
             ok = False
     print("OK" if ok else "PROBLEMS FOUND")
     return EXIT_PASS if ok else EXIT_ERROR
+
+
+def _doctor_protect(a) -> bool:
+    """D40 lines of `cmr doctor`: the protected roots and the sandbox state (active / not
+    configured / REFUSED). Returns False when a run would be refused."""
+    try:
+        roots = _roots(a)
+    except protect.ProtectError as e:
+        print(f"protected roots: INVALID - {e}")
+        return False
+    if not roots:
+        print("protected roots: none configured; sandbox: not configured")
+        return True
+    st = getattr(a, "protect_status", None) or protect.status(roots)
+    for r in st["roots"]:
+        alias = f" (-> {r['real']})" if r["real"] != r["given"] else ""
+        state = ("missing (offline?): nothing to protect there now" if not r["exists"] else
+                 "read-only" if r["read_only"] and not r["writable_mounts"] else
+                 "WRITABLE" if not r["read_only"] else
+                 "WRITABLE mounts below: " + ", ".join(r["writable_mounts"]))
+        src = "install" if r["source"] == "install" else f"${protect.ENV_ADD}"
+        print(f"protected root: {r['given']}{alias} [{src}]: {state}")
+    if st["problems"]:
+        override = protect.refusal(st) is None
+        print("sandbox: REFUSED - protected roots are not read-only here"
+              + (f" ({protect.ENV_DEV_OVERRIDE}=1: runs anyway, tests only)" if override else
+                 "; start cmr with its launcher (bin/cmr)"))
+        return override
+    print(f"sandbox: active ({st['sandbox'] or 'read-only without the launcher'}; "
+          f"{sum(r['exists'] for r in st['roots'])} of {len(st['roots'])} root(s) present)")
+    return True
 
 
 def cmd_logs(a) -> int:
@@ -591,6 +649,11 @@ def cmd_logs(a) -> int:
         return EXIT_PASS
     # collect: logs/ (cmr.log*; never the salt) + environment.txt (+ last N reports)
     out = Path(a.output or f"cmr-support-{time.strftime('%Y%m%d-%H%M%S')}.tar.gz")
+    try:
+        protect.guard_output(out, "the support bundle", _roots(a))   # D40
+    except protect.ProtectError as e:
+        print(f"config error: {e}", file=sys.stderr)
+        return EXIT_ERROR
     try:
         reports = []
         if a.reports:
@@ -747,8 +810,28 @@ def main(argv=None) -> int:
     a = p.parse_args(argv)
     if a.cmd == "logs" and a.action in ("path", "tail"):
         return a.func(a)      # reading the log does not write to it
+    # D40: protected read-only roots, before anything is written (the log included)
+    try:
+        a.protected = protect.configured_roots()
+        protect.guard_output(log.log_path(getattr(a, "log_file", None)), "the log file", a.protected)
+    except protect.ProtectError as e:
+        print(f"config error: {e}", file=sys.stderr)
+        return EXIT_ERROR
     log.setup(getattr(a, "log_level", None), getattr(a, "log_file", None),
               True if getattr(a, "log_private", False) else None)
+    a.protect_status = protect.status(a.protected) if a.protected else None
+    if a.protected:
+        _log_protect(a.protect_status)
+        refused = protect.refusal(a.protect_status)
+        if a.protect_status["problems"] and not refused:
+            LOG.warning("%s=1: running although protected roots are writable (tests only): %s",
+                        protect.ENV_DEV_OVERRIDE, a.protect_status["problems"])
+            print(f"WARNING: {protect.ENV_DEV_OVERRIDE}=1: protected roots are NOT read-only "
+                  "in this run (developer override, never on a production machine)", file=sys.stderr)
+        if refused and a.cmd != "doctor":     # doctor shows the state instead
+            LOG.error("%s", refused)
+            print(f"error: {refused}", file=sys.stderr)
+            return EXIT_ERROR
     t0 = time.monotonic()
     LOG.info("start cmr %s: %s", __version__,
              log.redact_argv(sys.argv[1:] if argv is None else list(argv), SAFE_OPTS,

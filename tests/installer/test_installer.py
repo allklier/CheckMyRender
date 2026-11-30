@@ -1475,3 +1475,158 @@ def test_built_bundle_vendors_pinned_akcommon(built):
                if "=" in l and not l.startswith("#"))
     w = top / "vendor" / f"akcommon-{pin['version']}-py3-none-any.whl"
     assert sha256(w) == pin["sha256"]
+
+
+# --- protected read-only roots (D40): --protect, protect.conf, sandboxed launcher -------------
+def bw_dir(rig, real=False) -> Path:
+    """A PATH folder holding bwrap: the fake (records its argv, runs the command unsandboxed)
+    or the real one."""
+    d = rig.tmp / ("bw_real" if real else "bw_fake")
+    d.mkdir(exist_ok=True)
+    if not (d / "bwrap").exists():
+        (d / "bwrap").symlink_to(shutil.which("bwrap") if real else FAKES / "bwrap")
+    return d
+
+
+def bw_line(rig) -> str:
+    lines = [l for l in rig.calls_text().splitlines() if l.startswith("bwrap --dev-bind")]
+    return lines[0] if lines else ""
+
+
+def test_protect_install_writes_conf_and_launcher_sandboxes(rig):
+    share = rig.tmp / "share"
+    (share / "jobs").mkdir(parents=True)
+    alias = rig.tmp / "alias"
+    alias.symlink_to(share / "jobs")                   # like /Volumes/x -> /media/x
+    gone = rig.tmp / "offline"                         # a mount that is not there now
+    bw = bw_dir(rig)
+    p = rig.run("--yes", "--protect", str(share), "--protect", str(alias), f"--protect={gone}",
+                extra_path=[str(bw)])
+    assert p.returncode == 0, out(p)
+    assert "Sandbox: bubblewrap 0.6.3 works" in p.stdout and f"{gone} (not found now" in p.stdout
+    conf = (rig.prefix / "protect.conf").read_text().splitlines()
+    assert [l for l in conf if not l.startswith("#")] == [str(share), str(alias), str(gone)]
+    assert f"protect={share}:{alias}:{gone}\n" in (rig.prefix / "install-state").read_text()
+    # the launcher binds the RESOLVED existing roots, nothing for the missing one, then runs cmr
+    rig.reset_calls()
+    r = run_launcher(rig, rig.link, "doctor", path=f"{bw}:{rig.path()}")
+    assert r.returncode == 0, r.stderr
+    assert bw_line(rig) == (f"bwrap --dev-bind / / --ro-bind {share} {share} --ro-bind {share}/jobs "
+                            f"{share}/jobs -- /bin/sh -c :")         # the start probe
+    calls = rig.calls_text()
+    assert (f"bwrap --dev-bind / / --ro-bind {share} {share} --ro-bind {share}/jobs {share}/jobs -- "
+            f"{rig.env_dir}/bin/python -I -m cmr doctor") in calls
+    assert "cmr doctor CMR_TESSERACT" in calls
+
+
+def test_protect_is_remembered_added_and_cleared(rig):
+    a, b = rig.tmp / "a", rig.tmp / "b"
+    a.mkdir(), b.mkdir()
+    bw = bw_dir(rig)
+    assert rig.run("--yes", "--protect", str(a), extra_path=[str(bw)]).returncode == 0
+    assert rig.run("--yes", extra_path=[str(bw)]).returncode == 0                  # kept
+    assert str(a) in (rig.prefix / "protect.conf").read_text()
+    assert rig.run("--yes", "--protect", str(b), extra_path=[str(bw)]).returncode == 0   # added
+    assert [l for l in (rig.prefix / "protect.conf").read_text().splitlines()
+            if not l.startswith("#")] == [str(a), str(b)]
+    p = rig.run("--yes", "--no-protect", "--protect", str(b), extra_path=[str(bw)])     # replaced
+    assert p.returncode == 0, out(p)
+    assert [l for l in (rig.prefix / "protect.conf").read_text().splitlines()
+            if not l.startswith("#")] == [str(b)]
+    p = rig.run("--yes", "--no-protect")                                         # cleared: no bwrap needed
+    assert p.returncode == 0, out(p)
+    assert "cleared (--no-protect)" in p.stdout and not (rig.prefix / "protect.conf").exists()
+    assert "protect=\n" in (rig.prefix / "install-state").read_text()
+    rig.reset_calls()
+    assert run_launcher(rig, rig.link, "doctor").returncode == 0
+    assert "bwrap" not in rig.calls_text()
+
+
+def test_protect_dry_run(rig):
+    (rig.tmp / "s").mkdir()
+    p = rig.run("--dry-run", "--protect", str(rig.tmp / "s"), extra_path=[str(bw_dir(rig))])
+    assert p.returncode == 0, out(p)
+    assert f"would write {rig.prefix}/protect.conf: {rig.tmp}/s" in p.stdout
+    assert "cmr_roots" in p.stdout and not rig.prefix.exists()
+
+
+@pytest.mark.parametrize("case", ["no_bwrap", "bwrap_fails", "darwin", "slash", "home", "inside"])
+def test_protect_refused_at_install_nothing_changed(rig, case):
+    (rig.tmp / "share").mkdir()
+    args, kw, extra = ["--yes", "--protect", str(rig.tmp / "share")], {}, [str(bw_dir(rig))]
+    if case == "no_bwrap":
+        extra, msg = [], "need bubblewrap (bwrap), which is not installed"
+    elif case == "bwrap_fails":
+        kw, msg = {"FAKE_BWRAP_FAIL": 1}, "cannot start a sandbox here (bwrap: setting up uid map"
+    elif case == "darwin":
+        kw, msg = {"FAKE_UNAME_S": "Darwin", "FAKE_UNAME_M": "arm64"}, "exists on Linux only"
+    elif case == "slash":
+        args[-1], msg = "/", "refusing --protect /"
+    elif case == "home":
+        args[-1], msg = str(rig.home.parent), f"it contains {rig.home}"
+    else:
+        args[-1], msg = str(rig.root), f"it contains {rig.prefix}"
+    p = rig.run(*args, extra_path=extra, **kw)
+    assert p.returncode == 2 and msg in p.stderr, out(p)
+    assert not rig.prefix.exists()
+
+
+def test_launcher_fails_closed(rig):
+    """Roots configured: no bwrap, a sandbox that does not start, or macOS = refuse, exit 3;
+    cmr itself never runs."""
+    (rig.tmp / "s").mkdir()
+    bw = bw_dir(rig)
+    assert rig.run("--yes", "--protect", str(rig.tmp / "s"), extra_path=[str(bw)]).returncode == 0
+    for path, env, msg in ((rig.path(), {}, "bubblewrap (bwrap) is not installed"),
+                           (f"{bw}:{rig.path()}", {"FAKE_BWRAP_FAIL": "1"},
+                            "the bubblewrap sandbox does not start (bwrap: setting up uid map"),
+                           (f"{bw}:{rig.path()}", {"FAKE_UNAME_S": "Darwin"}, "this system has no sandbox for them (bubblewrap is Linux only)")):
+        rig.reset_calls()
+        r = subprocess.run([str(rig.link), "doctor"], capture_output=True, text=True, cwd=rig.tmp,
+                           env={"HOME": str(rig.home), "PATH": path, "FAKES": str(FAKES),
+                                "FAKE_CALLS": str(rig.calls), **env})
+        assert r.returncode == 3 and f"cmr: refusing to run: {msg}" in r.stderr, r.stderr
+        assert "cmr doctor" not in rig.calls_text()
+
+
+def test_launcher_cmr_protect_env_adds_roots(rig):
+    """$CMR_PROTECT (colon-separated) adds roots also to an install without protect.conf; a
+    relative one is refused."""
+    assert rig.run("--yes").returncode == 0
+    x, y = rig.tmp / "x", rig.tmp / "y z"
+    x.mkdir(), y.mkdir()
+    bw = bw_dir(rig)
+    env = {"HOME": str(rig.home), "PATH": f"{bw}:{rig.path()}", "FAKES": str(FAKES),
+           "FAKE_CALLS": str(rig.calls)}
+    r = subprocess.run([str(rig.link), "doctor"], capture_output=True, text=True, cwd=rig.tmp,
+                       env={**env, "CMR_PROTECT": f"{x}::{y}"})
+    assert r.returncode == 0, r.stderr
+    assert f"--ro-bind {x} {x} --ro-bind {y} {y} -- {rig.env_dir}/bin/python -I -m cmr doctor" in rig.calls_text()
+    r = subprocess.run([str(rig.link), "doctor"], capture_output=True, text=True, cwd=rig.tmp,
+                       env={**env, "CMR_PROTECT": "rel/dir"})
+    assert r.returncode == 3 and "protected root 'rel/dir' is not an absolute path" in r.stderr
+
+
+def _real_bwrap_works() -> bool:
+    bw = shutil.which("bwrap")
+    return bool(bw) and subprocess.run([bw, "--dev-bind", "/", "/", "--", "/bin/sh", "-c", ":"],
+                                       capture_output=True).returncode == 0
+
+
+@pytest.mark.skipif(not _real_bwrap_works(), reason="bubblewrap missing or no user namespaces here")
+def test_real_bwrap_protected_root_is_read_only(rig):
+    """Real bubblewrap, a LOCAL temp folder as the protected root: a write through the launcher
+    fails with EROFS (also via a symlink alias), a write elsewhere works."""
+    share, other = rig.tmp / "share", rig.tmp / "other"
+    (share / "sub").mkdir(parents=True), other.mkdir()
+    alias = rig.tmp / "alias"
+    alias.symlink_to(share)
+    bw = bw_dir(rig, real=True)
+    assert rig.run("--yes", "--protect", str(alias), extra_path=[str(bw)]).returncode == 0
+    for target in (share / "sub/x", alias / "y"):
+        r = run_launcher(rig, rig.link, "writetest", str(target), path=f"{bw}:{rig.path()}")
+        assert r.returncode == 0 and "Read-only file system" in r.stdout, r.stdout + r.stderr
+        assert not target.exists()
+    r = run_launcher(rig, rig.link, "writetest", str(other / "ok"), path=f"{bw}:{rig.path()}")
+    assert "WROTE" in r.stdout and (other / "ok").exists()
+    (share / "outside_write").write_text("x")          # outside the sandbox it stays writable
