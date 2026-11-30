@@ -36,6 +36,7 @@ def final_space_name(ctx) -> tuple[str, str]:
 @register
 class OfflineColour(AnalysisCheck):
     id = "offline.colour"
+    default_severity = "warn"                # D36: shots to check, never FAIL by default
     requires_modules = ("numpy", "cv2", "torch", "akcommon")
     requires_inputs = ("offline",)
     qualities = ("fast", "high")
