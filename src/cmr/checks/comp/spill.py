@@ -7,7 +7,6 @@ from __future__ import annotations
 
 from ...engine import register
 from .base import CompCheck, comp_params
-from .core import SPILL_HUES
 
 
 @register
@@ -16,7 +15,7 @@ class Spill(CompCheck):
     kind = "spill"
     what = "edge spill"
     params_schema = comp_params(hues={"type": "array", "minItems": 1, "uniqueItems": True,
-                                      "items": {"enum": list(SPILL_HUES)}},
+                                      "items": {"enum": ["green", "blue", "magenta"]}},
                                 z={"type": "number", "minimum": 0})
     defaults = {"threshold": 25.0, "budget": 10, "hues": ["green", "blue", "magenta"]}
 

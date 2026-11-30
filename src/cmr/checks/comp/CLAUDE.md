@@ -114,7 +114,11 @@ busy bright city), busy plates whose natural thin dark lines (window frames, fol
 fences) are as deep as a fringe at q ~ 1 (they pass the depth limit) and outrank it; partial
 fringes (the dip exists only where the side ratio allows, so a contour breaks into pieces).
 Sharpened clean controls: no dark/bright hits at the default threshold except where natural
-lines already were. With a matte the model removes all three failure classes; its residual
+lines already were. The model also VETOES the x2 near-band boost of a picture region whose own band pixels read
+clean (median sign x k < 0.175: factor 0.5, `core.MODEL_VETO`, feature `k_on_region`): a curved
+high-contrast clean edge gives a small top-hat that the boost would otherwise lift over the
+threshold (found on the synthetic gate; surrogate numbers unchanged by it). With a matte the
+model removes all three failure classes; its residual
 false positives come from a dark element (k divides by F) and busy backgrounds (F/B estimates).
 Synthetic invariant gates (smoke): a clean premultiplied over gives no region >= 30 (with and
 without matte, dark and bright), a doubled premultiply is found on the band with no region
@@ -230,6 +234,20 @@ large smooth low-noise areas of the BT.709 city plate (sky, facades: the deliver
 nearly grainless there). Region pixel AUC 0.57-0.96. Margins are 0 where both saturate.
 Known limits: score saturation (raise `size_cap_px` / `z_cap` before tuning further); a
 plate that is itself clean (denoised, CG) gives no expectation; defocus does not lower grain.
+
+## Runtime (all detectors, dev machine, 12 threads, cpu-mode fast; UHD = 2 x 2 tile of a 1080p comp)
+| check | UHD s/frame final only | with matte |
+|---|---|---|
+| dark/bright_fringe | 0.69 | 1.02 |
+| spill (3 hues) | 4.8 | 4.1 |
+| matte_chatter | 0.70 | 1.10 |
+| matte_holes | 0.60 | 0.72 |
+| edge_sharpness | (SKIPPED) | 0.67 |
+| grain_mismatch | 0.32 | 0.33 |
+Plus decode: 4K ProRes 422 HQ to float RGB 0.07 s/frame (CPU); temporal checks decode every
+frame also in fast mode. Measured while another agent ran heavy jobs (numbers are upper-ish).
+Spill is the slow one (three top-hats with a 9 px ellipse + many small components on busy
+plates): use `hues: [green]` or quality fast. CPU only (OpenCV); GPU not needed so far.
 
 ## Root decisions proposed (for ../../../../CLAUDE.md, main thread)
 - D37 as built: seven checks, analysis tier, WARN by default (`Check.default_severity`),
