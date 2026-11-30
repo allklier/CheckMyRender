@@ -158,9 +158,11 @@ Scene-referred offline: 8.4 DE vs 1.06 (clean) / 1.59 (transfer variant), best =
 confusion at 0.82 DE: reported as INFO.
 Runtime (dev machine, `heavy` fast mode, other agents' jobs running; final 434 x 1080p EXR,
 7 shots): high ~50 s = final scan 12 s (26-28 ms/frame read + convert), offline stringout 1-2 s,
-per shot 4.4-5.3 s (8 frames: decode, align, sample, fit); fast ~23 s (3 frames per shot,
-measured with multi-threaded torch: per shot 1.2 s). With torch multi-threaded (before the
-assert fix) per shot was 2.8 s (high).
+per shot 4.4-5.3 s (8 frames: decode, align, sample, fit); fast ~31 s (3 frames, per shot
+2.0-2.5 s). With torch multi-threaded (before the assert fix): 2.8 s / 1.2 s per shot.
+Fast mode on all 8 variants: same flags, same false positives (none), same names except the
+display-offline SG3C shot, named "ARRI Wide Gamut 3 ... (or: S-Gamut3.Cine ...)"; worst clean
+shot 1.73 (rec709) / 2.04 (slog3) DE against the 2.5 limit (the tightest margin measured).
 A UHD EXR frame reads in ~0.2 s (7.5x HD), so a UHD final scans at ~5 frames/s: about 90 s
 per 434 frames.
 
