@@ -1,0 +1,104 @@
+"""Slate checks on EXR sequences (D27 addendum), end to end: synthetic scene-linear S-Gamut3.Cine
+slates (tests/slate/make_exr_slate.py, fictional values) at 4096x2304 and 1920x1080, 1-frame
+slate + 12 picture frames, the aligned label/value template with ignored thumbnail and footer
+(tests/slate/exr_slate.yaml). Clean = no slate problem; each planted error is caught by
+slate.content. Needs numpy, Pillow, ffmpeg and tesseract (CMR_TESSERACT or PATH): skipped
+cleanly without."""
+import json
+import os
+import shutil
+import sys
+from pathlib import Path
+
+import pytest
+import yaml
+
+from cmr import analysis
+from cmr.cli import main
+
+HERE = Path(__file__).parent
+sys.path.insert(0, str(HERE / "slate"))
+TESS = os.environ.get("CMR_TESSERACT") or shutil.which("tesseract")
+pytestmark = [
+    pytest.mark.skipif(not shutil.which("ffmpeg"), reason="ffmpeg not found"),
+    pytest.mark.skipif(bool(analysis.missing_modules(("numpy", "PIL"))), reason="needs numpy + Pillow"),
+    pytest.mark.skipif(not TESS, reason="tesseract not found (set CMR_TESSERACT)")]
+SIZES = {"4k": (4096, 2304), "2k": (1920, 1080)}
+REGEX = r"(?P<shot>[A-Z]{3}_\d{3}_\d{3})_v(?P<version>\d{3})\.#+\.exr"
+
+
+@pytest.fixture(scope="module")
+def media(tmp_path_factory):
+    import make_exr_slate as M
+    root = Path(os.environ.get("CMR_TEST_MEDIA") or tmp_path_factory.mktemp("media")) / "exr_slate"
+    out = {}
+    for tag, size in SIZES.items():
+        for d in [()] + [(x,) for x in sorted(M.DEFECTS)]:
+            name = "+".join(d) or "clean"
+            info = M.make(root / tag, size, 12, d)
+            out[(tag, name)] = Path(info["folder"]) / info["pattern"]
+    cfg = root / "cfg"
+    cfg.mkdir(exist_ok=True)
+    (cfg / "spec.yaml").write_text(yaml.safe_dump({
+        "spec_version": 1, "job": {"filename_regex": REGEX},
+        "video": {"fps": "24", "working_space": "lin_sgamut3cine"},
+        "timing": {"head_layout": [{"type": "slate", "frames": 1}, {"type": "program"}]}}))
+    (cfg / "profile.yaml").write_text(yaml.safe_dump({
+        "profile_version": 1, "name": "exr_slate", "checks": {
+            "filename": {"job": "${spec.job}"},
+            "slate.present": {"slate": "${spec.slate}", "tesseract": TESS},
+            "slate.consistency": {"slate": "${spec.slate}", "tesseract": TESS},
+            "slate.content": {"slate": "${spec.slate}", "job": "${spec.job}", "tesseract": TESS,
+                              "deliverables": None,
+                              "date": {"mode": "window", "window_days": 30, "severity": "fail"}}}}))
+    shutil.copy(HERE / "slate" / "exr_slate.yaml", cfg / "slate.yaml")
+    (cfg / "job.yaml").write_text(yaml.safe_dump({
+        "job_version": 1, "job": {"id": "exr_slate_test", "project": "9876_FictionalFilm",
+                                  "handles": "8/8"},
+        "spec": "spec.yaml", "profile": "profile.yaml", "slate": {"template": "slate.yaml"}}))
+    return out, cfg
+
+
+def run(media, tag, name, tmp_path):
+    files, cfg = media
+    rc = main(["check", "--job", str(cfg / "job.yaml"), "--report", "json", "-o", str(tmp_path),
+               str(files[(tag, name)])])
+    rep = json.loads((tmp_path / "cmr_report_latest.json").read_text())
+    return rc, rep["files"][0]["findings"]
+
+
+def problems(fs):
+    return [f for f in fs if f["check_id"].startswith("slate.") and f["severity"] not in ("PASS", "SKIPPED")]
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize("tag", sorted(SIZES))
+def test_clean_slate_passes(media, tag, tmp_path):
+    rc, fs = run(media, tag, "clean", tmp_path)
+    assert not problems(fs), [(f["check_id"], f["message"]) for f in problems(fs)]
+    sev = {f["check_id"]: f["severity"] for f in fs}
+    assert sev["slate.present"] == "PASS" and sev["slate.content"] == "PASS"
+    assert sev["slate.consistency"] == "SKIPPED"           # 1-frame slate: nothing to compare
+    assert sev["filename"] == "PASS"
+    assert rc == 0
+
+
+EXPECT = {"wrong_version": ("VERSION", "'7', expected '008'"),
+          "wrong_range": ("FRAME RANGE", "'11', expected '12'"),
+          "wrong_handles": ("HANDLES", "'8/10', expected '8/8'"),
+          "wrong_shot": ("FILE NAME", "does not match the expected form"),
+          "old_date": ("DATE", "days before the file date")}
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize("tag", sorted(SIZES))
+@pytest.mark.parametrize("defect", sorted(EXPECT))
+def test_planted_error_is_caught(media, tag, defect, tmp_path):
+    rc, fs = run(media, tag, defect, tmp_path)
+    field, text = EXPECT[defect]
+    bad = problems(fs)
+    assert len(bad) == 1, [(f["check_id"], f["message"]) for f in bad]
+    f = bad[0]
+    assert f["check_id"] == "slate.content" and f["severity"] == "FAIL"
+    assert f["evidence"][0]["kind"] == field and text in f["message"], f["message"]
+    assert f["frame_start"] == 0 and rc == 2

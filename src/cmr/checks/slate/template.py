@@ -10,13 +10,18 @@ bars are. Selected by `slate.template` in the job file (a path; relative to the 
       MISC:  {optional: true}       # may be missing from the slate; never required
       NOTES: {line: 11}             # alternative key: 11th line of the label column
     countdown: {x0: 0.78, y0: 0.68, x1: 0.94, y1: 0.94}    # words centred here are ignored
+    ignore_regions:                 # more such boxes (a picture thumbnail, a footer line)
+      - {x0: 0.70, y0: 0.05, x1: 0.97, y1: 0.40}
     bars:                           # optional; strips found automatically when no fractions
       colour: {band: top, y0: 0.0, y1: 0.03, x0: 0.0, x1: 1.0, segments: [white, ...]}
       grey: {band: bottom, y_targets: [235, 205, ...]}     # 8-bit Y targets per step
 
-`expect` holds the default expectation (tokens `{job.*}`, `{row.*}`, `{file.*}`); the job
-file's `slate.expect` overrides it per field (null/blank = not checked, "<empty>" = must be
-empty). `type`: text (default), title, id, duration, date, audio (see compare.py).
+`expect` holds the default expectation (tokens `{job.*}`, `{row.*}`, `{file.*}`, `{media.*}`);
+the job file's `slate.expect` overrides it per field (null/blank = not checked, "<empty>" =
+must be empty). `expect_regex` instead: a regular expression the read must fullmatch, with
+`{ns.key}` tokens rendered as escaped literals, e.g. `"{job.shot}_v{file.version}_[a-z]{2,3}"`
+(a job `slate.expect` value for the field replaces it with a plain expectation). `type`: text
+(default), title, id, duration, date, audio, integer (see compare.py).
 """
 from __future__ import annotations
 
@@ -33,6 +38,8 @@ from .compare import DATE_FORMATS, TYPES
 LAYOUTS = ("aligned", "label_colon")
 COLOUR_BARS = ["white", "yellow", "cyan", "green", "magenta", "red", "blue", "black"]
 _FRAC = {"type": "number", "minimum": 0, "maximum": 1}
+_BOX = {"type": "object", "additionalProperties": False,
+        "properties": {"x0": _FRAC, "x1": _FRAC, "y0": _FRAC, "y1": _FRAC}}
 _STRIP = {"type": "object", "additionalProperties": False,
           "properties": {"band": {"enum": ["top", "bottom"]},
                          "x0": _FRAC, "x1": _FRAC, "y0": _FRAC, "y1": _FRAC,
@@ -52,9 +59,10 @@ SCHEMA = {
                            "type": {"enum": list(TYPES)},
                            "optional": {"type": "boolean"},
                            "line": {"type": "integer", "minimum": 1},
-                           "expect": {"type": ["string", "number", "null"]}}}},
-        "countdown": {"type": "object", "additionalProperties": False,
-                      "properties": {"x0": _FRAC, "x1": _FRAC, "y0": _FRAC, "y1": _FRAC}},
+                           "expect": {"type": ["string", "number", "null"]},
+                           "expect_regex": {"type": "string", "minLength": 1}}}},
+        "countdown": _BOX,
+        "ignore_regions": {"type": "array", "items": _BOX},
         "bars": {"type": "object", "additionalProperties": False,
                  "properties": {"colour": _STRIP, "grey": _STRIP}},
     },
@@ -71,6 +79,9 @@ class Template:
         self.fields: dict[str, dict] = {}
         for name, f in data["fields"].items():
             f = dict(f or {})
+            if f.get("expect_regex") and f.get("expect") is not None:
+                raise ConfigError(f"slate template {path}: field {name}: give `expect` or "
+                                  "`expect_regex`, not both")
             f.setdefault("aliases", [name])
             f.setdefault("type", "text")
             f.setdefault("optional", False)
@@ -84,6 +95,7 @@ class Template:
         self.layout = data.get("layout") or "aligned"
         self.date_formats = list(data.get("date_formats") or [])
         self.countdown = data.get("countdown")
+        self.ignore_regions = list(data.get("ignore_regions") or [])
         self.bars = data.get("bars") or {}
 
     def required(self) -> list[str]:
@@ -95,6 +107,12 @@ class Template:
 
     def type(self, name: str) -> str:
         return self.fields.get(name, {}).get("type", "text")
+
+    def regexes(self, overrides: dict | None) -> dict:
+        """Field -> `expect_regex` pattern (unrendered), unless the job's `slate.expect` sets
+        that field (then the plain expectation applies)."""
+        return {n: f["expect_regex"] for n, f in self.fields.items()
+                if f.get("expect_regex") and n not in (overrides or {})}
 
     def expectations(self, overrides: dict | None) -> dict:
         """Field -> expectation expression (template default, job override wins)."""
