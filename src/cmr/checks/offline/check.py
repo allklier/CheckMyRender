@@ -46,7 +46,8 @@ class OfflineColour(AnalysisCheck):
         residual_factor=_num, neighbours=_int, frames_per_shot=_int,
         analysis_width={"type": "integer", "minimum": 160},
         name_ratio=_num, name_max_de=_num, named_factor=_num,
-        job_severity={"type": "string", "pattern": "^(?i:pass|info|warn|fail)$"})
+        job_severity={"type": "string", "pattern": "^(?i:pass|info|warn|fail)$"},
+        offset_severity={"type": "string", "pattern": "^(?i:pass|info|warn|fail)$"})
 
     def _spaces(self, ctx):
         from . import colourspace as cs     # numpy: only once the tier is known to be there
@@ -142,6 +143,7 @@ class OfflineColour(AnalysisCheck):
                 f"the offline's own look is unknown; check against the plate",
                 jsev, frame_start=0, frame_end=max(0, (ctx.timeline.file_frames or 1) - 1),
                 evidence=[{"kind": "job", **job, "transform": res.get("transform")}]))
+        out += self._offset(ctx, res.get("offset"))
         judged = [c.evidence[0] for c in candidates if not c.evidence[0].get("skip")]
         broke = sum(1 for e in judged if e.get("breaks"))
         if judged:      # always: the per-shot numbers of the run (PASS, also next to WARNs)
@@ -153,9 +155,34 @@ class OfflineColour(AnalysisCheck):
                 evidence=[{"kind": "summary", "transform": res.get("transform"),
                            "thresholds": thr, "floor": res.get("floor"),
                            "mapping": res.get("mapping"), "job": job,
+                           "offset": res.get("offset"), "offline_source": res.get("offline_source"),
                            "shots": [{k: e.get(k) for k in ("shot", "offline_frames", "final_frames",
                                                             "samples", "neighbours", "fit_residual_de",
                                                             "floor_de", "reg_error_px", "breaks",
                                                             "named", "match", "skip")}
                                      for e in (c.evidence[0] for c in candidates)]}]))
         return out
+
+    def _offset(self, ctx, v):
+        """D38 addendum: the offline's frame offset as the shot mapping found it (render frame =
+        offline frame + offset). Not configured: INFO with the measured value (one value only).
+        Configured: `offset_severity` (WARN) naming the shots whose mapping disagrees."""
+        if not v:
+            return []
+        sign = lambda x: f"{x:+d}"
+        ev = [{"kind": "offset", **v}]
+        if v["configured"] is None:
+            if v["measured"] is None:
+                return []           # several offsets (a stringout with handles): not one number
+            return [ctx.finding(
+                f"offline frame offset measured {sign(v['measured'])} (render frame = offline frame "
+                f"{sign(v['measured'])}); set job inputs.offline.offset to state it", Severity.INFO,
+                evidence=ev)]
+        if not v.get("disagrees"):
+            return []
+        seen = sorted({x["offset"] for x in v["per_shot"] if x["shot"] in v["disagrees"]})
+        return [ctx.finding(
+            f"offline frame offset: configured {sign(v['configured'])} but the pictures show "
+            f"{', '.join(map(sign, seen))} (shot(s) {', '.join(map(str, v['disagrees']))}); "
+            f"pairing uses the measured mapping", Severity.parse(ctx.params.get("offset_severity") or "warn"),
+            evidence=ev)]

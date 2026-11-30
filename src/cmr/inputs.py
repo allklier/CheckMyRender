@@ -51,7 +51,8 @@ class MatteInput:
     folder: str
     pattern: str
     channel: str = DEFAULT_MATTE_CHANNEL
-    offset: int = 0                         # render frame = matte frame + offset
+    offset: int | None = None               # render frame = matte frame + offset (None = 0,
+                                            # not given: measured offsets are only reported)
 
     @property
     def path(self) -> Path:
@@ -73,7 +74,7 @@ class MatteInput:
         pairs file frame i with the matte's (first + i - offset). None = no such matte frame."""
         n = (media.sequence.first + final_index) if media.kind == "sequence" \
             else matte_seq.first + final_index
-        n -= self.offset
+        n -= self.offset or 0
         return n - matte_seq.first if n in matte_seq.names else None
 
 
@@ -90,7 +91,7 @@ class JobInputs:
             return None
         return cls(edit=d.get("edit"), offline=d.get("offline"),
                    mattes=[MatteInput(m["folder"], m["pattern"], m.get("channel") or
-                                      DEFAULT_MATTE_CHANNEL, int(m.get("offset") or 0))
+                                      DEFAULT_MATTE_CHANNEL, m.get("offset"))
                            for m in d.get("mattes") or []])
 
     def has(self, name: str) -> bool:

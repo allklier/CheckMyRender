@@ -180,8 +180,10 @@ def job_inputs(inp: dict | None, base: Path) -> dict | None:
     Every named file/folder must exist and a matte pattern must name an EXR sequence
     (ConfigError, exit 3). The offline may be an image sequence (D38 addendum: a pattern
     `name####.jpg` / `name.%04d.jpg`, one frame, or a folder; JPEG/PNG/TIFF/EXR), which must
-    hold frames. Returns {edit, offline {file, edit, colour, offset, sequence}, mattes
-    [{folder, pattern, channel, offset}]} or None when the job file has no `inputs:` block."""
+    hold frames. `offset` stays None when not given (pairing uses 0; the offset measurement
+    reports the measured value as INFO then, WARN when a given one disagrees). Returns {edit,
+    offline {file, edit, colour, offset, sequence}, mattes [{folder, pattern, channel,
+    offset}]} or None when the job file has no `inputs:` block."""
     if inp is None:
         return None
     from .inputs import DEFAULT_MATTE_CHANNEL, DEFAULT_OFFLINE_COLOUR, is_image_sequence
@@ -211,7 +213,7 @@ def job_inputs(inp: dict | None, base: Path) -> dict | None:
         out["offline"] = {"file": f,
                           "edit": path(off["edit"], "offline.edit") if off.get("edit") else None,
                           "colour": off.get("colour") or DEFAULT_OFFLINE_COLOUR,
-                          "offset": int(off.get("offset") or 0), "sequence": seq}
+                          "offset": off.get("offset"), "sequence": seq}
     for i, m in enumerate(inp.get("mattes") or []):
         folder = path(m["folder"], f"mattes[{i}].folder", folder=True)
         try:
@@ -223,7 +225,7 @@ def job_inputs(inp: dict | None, base: Path) -> dict | None:
                               "sequence name like name.####.exr")
         out["mattes"].append({"folder": folder, "pattern": m["pattern"],
                               "channel": m.get("channel") or DEFAULT_MATTE_CHANNEL,
-                              "offset": int(m.get("offset") or 0)})
+                              "offset": m.get("offset")})
     return out
 
 

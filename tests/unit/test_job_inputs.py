@@ -42,9 +42,9 @@ def test_inputs_resolve_and_default(files):
     i = js["inputs"]
     assert i["edit"] == str(files / "edit" / "cut.edl")
     assert i["offline"] == {"file": str(files / "off.mov"), "edit": None, "colour": "rec709",
-                            "offset": 0, "sequence": False}
+                            "offset": None, "sequence": False}
     assert i["mattes"] == [{"folder": str(files / "pre" / "mattes"), "pattern": "m.####.exr",
-                            "channel": "A", "offset": 0}]
+                            "channel": "A", "offset": None}]
     ji = JobInputs.from_settings(i)
     assert ji.has("edit") and ji.has("offline") and ji.has("mattes")
     assert ji.given()["mattes"][0]["channel"] == "A"
@@ -131,7 +131,7 @@ def test_offline_image_sequence_forms(files, given):
     for n in (1001, 1002, 1003):
         (files / "ref" / f"sh_ref{n}.jpg").write_bytes(b"x")
     off = job_settings(job(files, {"offline": {"file": given}}))["inputs"]["offline"]
-    assert off["sequence"] is True and off["offset"] == 0
+    assert off["sequence"] is True and off["offset"] is None
     from cmr.sequence import IMAGE_EXTS, open_sequence
     s = open_sequence(off["file"], read_headers=False, exts=IMAGE_EXTS)
     assert (s.prefix, s.first, s.last, s.suffix) == ("sh_ref", 1001, 1003, ".jpg")

@@ -80,19 +80,27 @@ def cut(tmp_path_factory):
          "-c:v", "libx264", "-crf", "18", "-pix_fmt", "yuv420p", "-color_range", "tv",
          "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709",
          str(d / "offline.mov")], stdin=subprocess.PIPE)
-    k = 1001
+    k, r = 1001, 1001
+    for sub in ("ref", "sync"):
+        (d / sub).mkdir()
     for i in range(4):
         code = scene(7 + i, N + 2 * HANDLES)
         good = cs.untone(cs.to_linear(code, "bt1886")) @ cs.rgb_to_rgb("bt709", "ap1").T
         for j, fr in enumerate(good):
             write_exr(d / "final" / f"sh.{k:04d}.exr",
                       (fr @ bad.T if i == 2 else fr).astype(np.float32))
+            lin = fr @ cs.rgb_to_rgb("ap1", "bt709").T * 1.15
+            img = np.clip(cv2.resize(cs.from_linear(cs.tone(lin), "bt1886").astype(np.float32),
+                                     (OW, OH), interpolation=cv2.INTER_AREA), 0, 1)
+            # D38 addendum: the same offline as a JPEG sequence (numbers without a separator);
+            # `sync` holds every final frame (handles too) numbered from 2001
+            jpg = (img[..., ::-1] * 255 + 0.5).astype(np.uint8)
+            cv2.imwrite(str(d / "sync" / f"sync{k + 1000}.jpg"), jpg, [cv2.IMWRITE_JPEG_QUALITY, 95])
             k += 1
             if HANDLES <= j < HANDLES + N:
-                lin = fr @ cs.rgb_to_rgb("ap1", "bt709").T * 1.15
-                img = cv2.resize(cs.from_linear(cs.tone(lin), "bt1886").astype(np.float32),
-                                 (OW, OH), interpolation=cv2.INTER_AREA)
-                off.stdin.write((np.clip(img, 0, 1) * 65535 + 0.5).astype("<u2").tobytes())
+                off.stdin.write((img * 65535 + 0.5).astype("<u2").tobytes())
+                cv2.imwrite(str(d / "ref" / f"sh_ref{r}.jpg"), jpg, [cv2.IMWRITE_JPEG_QUALITY, 95])
+                r += 1
     off.stdin.close()
     assert off.wait() == 0
     edl(d / "final.edl", [N + 2 * HANDLES] * 4)     # cut points of the final and the offline
@@ -138,3 +146,52 @@ def test_unknown_colour_name_is_a_configuration_error(cut, tmp_path):
     rep = json.loads((cut / "rep" / "cmr_report_latest.json").read_text())
     f = [x for x in rep["files"][0]["findings"] if x["check_id"] == "offline.colour"]
     assert f[0]["severity"] == "ERROR" and "unknown colour space 'rec7o9'" in f[0]["message"]
+
+
+def _job(d, name, offline):
+    job = yaml.safe_load((d / "job.yaml").read_text())
+    job["inputs"]["offline"] = offline
+    (d / name).write_text(yaml.safe_dump(job))
+    return d / name
+
+
+def findings_job(d, job):
+    rc = main(["check", "--job", str(job), str(d / "final" / "sh.####.exr")])
+    rep = json.loads((d / "rep" / "cmr_report_latest.json").read_text())
+    return rc, [f for f in rep["files"][0]["findings"] if f["check_id"] == "offline.colour"]
+
+
+@pytest.mark.slow
+def test_jpeg_sequence_offline_with_handles(cut):
+    """D38 addendum: a JPEG sequence offline (`sh_ref1001.jpg`, no separator) works like the
+    movie; the offline lacks the 3-frame handles, so each shot has its own offset (3, 9, 15,
+    21): a configured 3 is confirmed on shot 1 and WARNed for shots 2-4."""
+    rc, fs = findings_job(cut, _job(cut, "job_jpg.yaml", {"file": "ref/sh_ref####.jpg",
+                                                          "edit": "offline.edl", "offset": 3}))
+    named = [f for f in fs if f["severity"] == "WARN" and f["evidence"][0].get("kind") == "shot"]
+    assert [f["evidence"][0]["shot"] for f in named] == [3], [f["message"] for f in fs]
+    assert "S-Gamut3.Cine footage used as ACES AP1" in named[0]["message"]
+    off = [f for f in fs if f["evidence"][0].get("kind") == "offset"]
+    assert len(off) == 1 and off[0]["severity"] == "WARN", [f["message"] for f in fs]
+    assert "configured +3 but the pictures show +9, +15, +21 (shot(s) 2, 3, 4)" in off[0]["message"]
+    summary = [x for x in fs if x["severity"] == "PASS"][0]["evidence"][0]
+    assert summary["offline_source"]["kind"] == "sequence"
+    assert summary["offline_source"]["first"] == 1001
+    assert [x["offset"] for x in summary["offset"]["per_shot"]] == [3, 9, 15, 21]
+
+
+@pytest.mark.slow
+def test_jpeg_sequence_offset_measured(cut):
+    """An offline in sync with the render (every frame, numbered 2001..): one offset, -1000.
+    Not configured -> INFO with the value; configured right -> no offset finding; configured
+    wrong -> WARN."""
+    _, fs = findings_job(cut, _job(cut, "job_s1.yaml", {"file": "sync"}))
+    off = [f for f in fs if f["evidence"][0].get("kind") == "offset"]
+    assert [f["severity"] for f in off] == ["INFO"], [f["message"] for f in fs]
+    assert "measured -1000" in off[0]["message"]
+    _, fs = findings_job(cut, _job(cut, "job_s2.yaml", {"file": "sync/sync2001.jpg", "offset": -1000}))
+    assert not [f for f in fs if f["evidence"][0].get("kind") == "offset"]
+    _, fs = findings_job(cut, _job(cut, "job_s3.yaml", {"file": "sync/sync%04d.jpg", "offset": -999}))
+    off = [f for f in fs if f["evidence"][0].get("kind") == "offset"]
+    assert [f["severity"] for f in off] == ["WARN"]
+    assert "configured -999 but the pictures show -1000" in off[0]["message"]
