@@ -332,7 +332,7 @@ def _pick_version_folder(folder: Path, pattern: str, pick: str, job: dict) -> di
     frx = frx if frx is not None and VERSION_GROUP in frx.groupindex else None
     names = sorted(n for n in os.listdir(folder) if not n.startswith(".")
                    and fnmatch.fnmatchcase(nfc(n), pattern) and (folder / n).is_dir())
-    notices, ok, seqs = [], {}, {}
+    notices, ok, seqs, bad = [], {}, {}, {}
 
     def notice(n, why):
         notices.append({"severity": "WARN", "file": n, "message": why})
@@ -350,6 +350,7 @@ def _pick_version_folder(folder: Path, pattern: str, pick: str, job: dict) -> di
             seq = seq_mod.open_sequence(folder / n, read_headers=False)
         except seq_mod.SequenceError as e:
             notice(n, f"{e}: not considered (a version folder holds one EXR sequence)")
+            bad[int(v)] = (n, str(e))
             continue
         fm = frx.fullmatch(nfc(seq.display)) if frx else None
         fv = fm and fm.group(VERSION_GROUP)
@@ -368,6 +369,11 @@ def _pick_version_folder(folder: Path, pattern: str, pick: str, job: dict) -> di
         raise ConfigError("job input: several folders have the same version number: " + "; ".join(
             f"version {v}: {', '.join(ns)}" for v, ns in sorted(dup.items())))
     version = max(ok)
+    if bad and max(bad) > version:   # user decision 2026-11-30: never fall back to an older version
+        n, why = bad[max(bad)]
+        raise ConfigError(f"job input: the newest version folder {n} (version {max(bad)}) holds no "
+                          f"usable sequence ({why}); cmr does not fall back to an older version "
+                          f"(highest usable: version {version})")
     name = ok[version][0]
     return {"folder": str(folder), "pattern": pattern, "pick": pick, "kind": "sequence",
             "picked": name, "path": str(folder / name), "sequence": seqs[name],
