@@ -230,7 +230,7 @@ class Black(Check):
   or `profile` without the flag); per-finding `quality` stays the mode actually used.
   `cmr waive` accepts reports 1.0-1.4.
 
-## Waivers (D17) - `src/cmr/waivers.py`, report schema 1.1 (1.2: category waivers, cap)
+## Waivers (D17) - `src/cmr/waivers.py`, report schema 1.1 (1.2: category waivers, cap; spatial waivers: file version 3)
 - CLI: `cmr check ... --waivers W.yaml`; `cmr waive REPORT.json` (lists waivable findings with
   their number N = 1-based position over all findings of all files in the report),
   `cmr waive REPORT.json --finding N ... | --all-check ID --reason TEXT [--expires YYYY-MM-DD]
@@ -349,6 +349,59 @@ class Black(Check):
   constant (black is black). Audio envelope does not see timbre changes at equal level. Files
   with non-zero start_time, long-GOP real files and 5.1 seek accuracy: UNVERIFIED. Roadmap:
   moved content, reviewer identity, exact-hash mode, metadata waivers.
+- Spatial waivers (bbox locator; for the D37 `comp.*` checks; built 2026-11-30, waiver file
+  version 3, report schema unchanged 1.5: only optional keys added).
+  **Finding contract** (what a detector must emit to be region-waivable): `evidence[0].bbox` =
+  `[x, y, w, h]` ints, x, y >= 0, w, h >= 1, pixels of the video stream's NATIVE decoded raster
+  (origin top-left, x right, y down; storage size, no SAR/display correction), the union box of
+  the defect over the finding's frame range (a defect that moves far = several findings);
+  `evidence[0].raster` = `[W, H]` the stream's width/height (`ctx.media.video[i]`), strongly
+  recommended (without it no scaling to other rasters). Malformed bbox = treated as no bbox.
+  `media_kind("comp.*") == "video"`, so comp findings are waivable like video.* findings.
+  Coordinates: PIXELS + raster, not normalised: findings and the user's `--region` are read in
+  pixels off the report, exact at the native raster; a box from another raster is scaled
+  proportionally (`scale_box`, outward to whole pixels) only when both sides carry a raster.
+  **Matching** (`region_match`): containment, not IoU: area(finding box inside the waiver box
+  grown by `region_pad_px`) / area(finding box) >= `region_min_overlap`. Defaults 0.5 and 8 px
+  (profile `waivers:`): IoU punishes small/thin boxes (a 40x3 fringe box moved 2 px has IoU
+  ~0.3) and a box that shrinks; containment + pad accepts a jittering or shrinking box and
+  rejects a box that moved away or GREW beyond the waived region (a 400x200 box around a 40x4
+  waiver is a new finding). A per-finding waiver has `bbox` (+ `raster`) when it was made with a
+  region fingerprint; it then needs a finding with a bbox (no bbox = no match). Waivers without
+  `bbox` behave as before (finding bbox ignored).
+  **Region fingerprint** (`video_region_cells`, algorithm `luma9x8-box-crop-zmrms`, version 1):
+  crop = bbox + `REGION_FP_PAD` 16 px per side, grown centred to >= `REGION_MIN` 64x64,
+  shifted/clamped into the raster (smaller raster: whole axis) (`region_crop`); ffmpeg
+  `extractplanes=y,crop=w=..:h=..:x=..:y=..:exact=1` (RGB: `crop=...:exact=1,extractplanes=
+  r+g+b[r][g][b];[r][g][b]vstack=inputs=3`) (`ffmpeg -h filter=crop`: w, h, x, y, exact; 6.1.1)
+  -> the same `luma_cells` 9x8 box means (8-bit codes, pure Python). Values = the 72 cells per
+  sampled frame (8 frames, as v2) + `crop`, `raster`, `plane`, `ffmpeg`. Distance
+  (`region_distance`) = per frame RMS of the cell differences after removing each side's mean
+  (level shift ignored, like dHash), max over frames, 2 decimals; tolerance `region_max_rms`
+  3.0. Why not dHash on the crop: measured (1080p testsrc2 + temporal grain `noise=alls=10:allf
+  =t`, other grain seed = "re-render"): dHash bits re-grain 64x64 24-38 of 64 (32x32 35-38,
+  128x128 13-28), crf 18 12-14, i.e. no usable tolerance; zero-mean RMS re-grain 1.0-1.2 (32x32
+  1.7-2.0, 128 0.6-0.8), crf 18 0.6-0.7, crf 28 0.8-1.2, a 40x2 black line added inside 8.6
+  (128x128: 3.3), a 32x64 white object 20.3; so 64x64 minimum and 3.0 tolerance. Test media
+  (no grain): change elsewhere 0.0, white 30x12 box inside 5.45 (whole-frame dHash: 0 bits for
+  BOTH, i.e. blind to the in-region change), UHD bicubic upscale with scaled crop 0.0. Crop
+  equivalence: the ffmpeg crop is byte-identical to slicing the full native plane in Python (4:2:2
+  10-bit at odd x/y and rgb24; test), so the values stay build-independent (cross-build run
+  UNVERIFIED: only 6.1.1 here). No v1 fallback: an unsupported pix_fmt raises FingerprintError
+  (`cmr waive` errors; in `cmr check` = content changed). Another raster at check time: the
+  waiver's (already padded) crop is scaled and clamped, not re-padded. Cost (dev machine, 8
+  frames incl. ffmpeg start): 1080p ProRes ~1.07 s per finding (whole frame 1.23 s), UHD ~3.3 s
+  (3.9 s); decode dominates.
+  **Category `region`**: `cmr waive --category ID --region x,y,w,h [--raster WxH]` (picture
+  checks only; `--raster` only with `--region`); entry keys `region`, optional `raster`; matching
+  = `region_match` with the same overlap/pad; no fingerprint. Console scope `... region
+  x,y,w,h on WxH <= WARN`. `waivers` summary entries carry `bbox`/`region`/`raster` when set.
+  **File version 3** (`REGION_VERSION`): `save` writes 3 when any entry has `bbox` or `region`
+  (else 2/1 as before); `load` reads 1-3 and refuses bbox/region entries in a file below 3, so an
+  older build refuses the file instead of ignoring a region (a category waiver without its region
+  would waive the whole check). `cmr waive REPORT` listing shows `region x,y,w,h` for bbox findings.
+  Limits: a moved box = new finding (stale waiver); one box per finding; float/bayer formats
+  unsupported; the region fingerprint ignores a uniform level change inside the crop.
 
 ## Findings cap (report schema 1.2) - `report.cap_findings`, `cmr check --max-findings N`
 - Per check id: after waivers, the problem findings (INFO..ERROR, not WAIVED) are ranked by

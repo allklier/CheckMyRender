@@ -71,6 +71,15 @@ lines + 2 side bars planted via vf_extra: default cap 10 -> 4 suppressed, `--max
 profile `max_findings` and flag override; `--category` WARN ceiling waives the 2 mattes while 12
 edge FAILs stay; stale category; edge FAIL ceiling -> exit 0; CLI validation).
 
+Spatial waivers (bbox locator): `tests/unit/test_waivers_spatial.py` (bbox validation, scaling,
+containment + pad, crop size/borders, jitter/moved/grown boxes, min overlap, other raster, region
+distance level-invariant, category region + ceiling, validation, file versions 1/2/3, profile
+schema), `tests/test_waivers_spatial_media.py` (slow; a TEST-ONLY check `comp.test_region`
+registered in the module reports profile-listed boxes with bbox + raster; waive -> WAIVED, change
+elsewhere still WAIVED, change inside = content changed, jitter/moved box, UHD scaled, category
+`--region`, CLI validation, ffmpeg crop == Python slice of the native plane).
+Markers (pyproject): `smoke` (quick gate), `slow` (>= ~2 s).
+
 ## QC test suite (real renders; PROPOSED; runner + comparison built, phase 2)
 Real client material never enters the repo: the suite lives OUTSIDE it (path per machine in
 CLAUDE.local.md); media stays on the read-only file share and is referenced, never copied.
