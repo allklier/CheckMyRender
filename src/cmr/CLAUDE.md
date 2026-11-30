@@ -274,6 +274,7 @@ class DarkFringe(AnalysisCheck):
   (folder, `#`, printf `%0Nd`, or an IMAGE_EXTS suffix) is scanned with
   `open_sequence(read_headers=False, exts=IMAGE_EXTS)` at config time (no frames / wrong type
   = ConfigError); the `offline` dict gets `sequence: bool` and `offset`.
+- Input coverage: check `inputs.coverage` (INFO line per input; comp/CLAUDE.md).
 
 ## job.yaml as the entry point (D31; report schema 1.4)
 - Job file (`config.JOB_SCHEMA`, `job_version: 1`): sections `job` / `deliverables` / `slate`

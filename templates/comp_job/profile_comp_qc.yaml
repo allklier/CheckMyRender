@@ -29,6 +29,8 @@ checks:
   # neighbour shots: only the whole-job note and the measured frame offset are reported.
   offline.colour: {severity: warn}
 
+  # Which picture frames have a matte / offline frame after the offset: one INFO line per input
+  inputs.coverage: {}
   # Comp edges (D37) and the matte frame offset (D38); mattes from inputs.mattes.
   inputs.matte_offset: {severity: warn}
   comp.dark_fringe: {severity: warn}

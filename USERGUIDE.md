@@ -1719,6 +1719,23 @@ inputs:
     offset: 8
 ```
 
+### inputs.coverage: which frames have a matte or offline frame
+
+One INFO line per job input (each matte, the offline) and run, shared by every check that uses
+that input: how many PICTURE frames (the program range: slate excluded) have a paired input
+frame after the input's `offset`, and which do not, as compact frame ranges:
+
+```
+  INFO    inputs.coverage: matte comp_matte_v01.######.exr: 151 of 151 picture frames (offset +1)
+  INFO    inputs.coverage: matte roto_v02.####.exr: frames 1001-1120 of 1001-1151 (offset +1); 1121-1151 without a matte frame
+  INFO    inputs.coverage: offline: frames 1009-1143 of 1001-1151 (offset +8); 1001-1008, 1144-1151 not in the offline
+```
+
+Never a WARN or FAIL for partial coverage (a matte may cover part of a shot; a short render is
+`timing.frame_count`'s finding). The comp checks run on uncovered frames without that matte.
+Off in stock profiles; on in `templates/comp_job/profile_comp_qc.yaml` and
+`templates/profiles/client_offline_colour.yaml` (`inputs.coverage: {}`).
+
 ### inputs.matte_offset: are the mattes paired with the right frames?
 
 Comp mattes (`inputs: mattes:`) are paired with the render by frame number. When the

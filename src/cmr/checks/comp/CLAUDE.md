@@ -277,3 +277,14 @@ plates): use `hues: [green]` or quality fast. CPU only (OpenCV); GPU not needed 
   (EXR, dev machine): 2.3 s with 3 samples, 3.3 s with 6. Real mattes: UNVERIFIED.
 - Tests: tests/comp/test_matte_offset.py (smoke: `measure` on in-memory frames; slow: e2e with
   a 1-frame slate and a matte numbered one earlier: configured 1 PASS, none INFO +1, 0 WARN).
+- `inputs.coverage` (checks/inputs_coverage.py, core check, no tier; user decision
+  2026-11-30): one INFO finding per input (each matte, the offline) and run, frames = the
+  program range, evidence `kind: coverage` {input, pattern, offset, picture, paired}: "N of M
+  picture frames (offset +k)" or "frames A-B of C-D (offset +k)" when the paired frames are
+  one run, then the unpaired frames as compact ranges ("... without a matte frame" / "... not
+  in the offline"). Chosen as ONE dedicated check (not per comp check, not a run notice: run
+  notices are for the input pick and raise the exit code; a finding at INFO does not). Mattes
+  pair by `MatteInput.pair`, the offline by number - offset (a movie offline: file frames
+  0..N-1 from cmr's probe + timeline). Never WARN/FAIL. Test: tests/test_inputs_coverage_media.py
+  (matte shorter than the render, matte with a gap, full matte, gap without offset, JPEG
+  offline with offset +2).
