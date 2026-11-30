@@ -143,7 +143,12 @@ PROFILE_SCHEMA = {
         "waivers": {"type": "object", "additionalProperties": False,   # matching tolerances (D17)
                     "properties": {"video_max_bits": {"type": "integer", "minimum": 0, "maximum": 64},
                                    "audio_max_db": {"type": "number", "minimum": 0},
-                                   "margin_frames": {"type": "integer", "minimum": 0}}},
+                                   "margin_frames": {"type": "integer", "minimum": 0},
+                                   # spatial waivers (bbox / region locator)
+                                   "region_min_overlap": {"type": "number", "exclusiveMinimum": 0,
+                                                          "maximum": 1},
+                                   "region_pad_px": {"type": "integer", "minimum": 0},
+                                   "region_max_rms": {"type": "number", "minimum": 0}}},
     },
     "additionalProperties": False,
 }

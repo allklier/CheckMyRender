@@ -16,6 +16,10 @@ def scope(w: dict) -> str:
     s = " ".join([w["check_id"]] + [f"{k}={w[k]}" for k in ("kind", "edge", "channel") if w.get(k) is not None])
     if w.get("frame_start") is not None:
         s += f" frames {w['frame_start']}-{w['frame_end']}"
+    if w.get("region"):
+        s += f" region {','.join(map(str, w['region']))}"
+        if w.get("raster"):
+            s += f" on {w['raster'][0]}x{w['raster'][1]}"
     return f"{s} <= {str(w['max_severity']).upper()}"
 
 

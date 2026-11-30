@@ -81,3 +81,25 @@ waivers:
   reason: Intentional distortion effect on the right channel in the opening
   created: '2026-10-26'
   expires: '2026-12-31'
+
+# --- region waivers (picture checks that report a box, e.g. the comp.* checks) ---------
+# Commented out: a file with a `bbox` or `region` entry must say `waiver_version: 3`
+# (older cmr versions then refuse the file instead of waiving the whole check).
+# Boxes are [x, y, w, h] in pixels of the file, from the top-left corner; `raster` is the
+# frame size they refer to (files of another size get them scaled).
+# - id: W0004                          # per finding: made by `cmr waive REPORT --finding N`
+#   check_id: comp.dark_fringe
+#   stream: 0
+#   bbox: [900, 500, 40, 4]            # the finding's box; a later finding must lie mostly inside
+#   raster: [1920, 1080]
+#   frame_start: 30
+#   frame_end: 40
+#   fingerprint: {type: video_region_cells, ...}   # the picture inside the box (+ a margin)
+#   reason: Edge accepted by the supervisor
+# - id: W0005                          # category: `cmr waive --category comp.dark_fringe
+#   type: category                     #   --region 850,450,200,100 --raster 1920x1080 ...`
+#   check_id: comp.dark_fringe
+#   region: [850, 450, 200, 100]
+#   raster: [1920, 1080]
+#   max_severity: warn
+#   reason: Window frame, dark by design

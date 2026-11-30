@@ -1731,6 +1731,39 @@ Tolerances (profile, top level; defaults):
 | `video_max_bits` | 10 | how many of the 64 fingerprint bits may differ on any sampled frame |
 | `audio_max_db` | 2.0 | level difference allowed on any sampled frame |
 | `margin_frames` | 5 | how far a finding may extend outside the waived range |
+| `region_min_overlap` | 0.5 | region waivers: share of the finding's box that must lie inside the waived region |
+| `region_pad_px` | 8 | region waivers: the waived region is grown by this many pixels on each side |
+| `region_max_rms` | 3.0 | region waivers: how much the picture inside the region may change (8-bit code values, RMS) |
+
+### Waivers for a region of the picture
+
+Some picture checks (the comp edge checks, `comp.*`, when they are built) report WHERE in the
+frame a problem is: a box `x,y,w,h` in pixels of the file, measured from the top-left corner.
+`cmr waive REPORT.json` shows it in the listing (`... region 900,500,40,4 (file.mov)`). For
+such findings both kinds of waiver also look at the place in the picture:
+
+- **per finding:** the waiver remembers the box. A later finding is the same one only if its box
+  lies mostly inside the waived box (at least half of it, `region_min_overlap`; the waived box is
+  grown by 8 pixels, `region_pad_px`, so a detector that moves its box by a few pixels still
+  matches). The fingerprint covers only that part of the picture (the box plus 16 pixels around
+  it, at least 64x64 pixels), so a change elsewhere in the frame does not re-flag it, and a
+  change inside it does ("content changed").
+- **category:** `--region x,y,w,h` waives every finding of the check whose box lies mostly in
+  that region, e.g. "this window frame always shows a dark line" (the form; `comp.dark_fringe`
+  does not exist yet, so today this command answers `unknown check id`):
+
+```
+cmr waive --category comp.dark_fringe --region 850,450,200,100 --raster 1920x1080 --max-severity warn --reason "Window frame, dark by design" -o waivers.yaml
+W0004: category comp.dark_fringe region 850,450,200,100 on 1920x1080 <= WARN
+```
+
+`--raster WxH` is the frame size the region was read from (take it from the report). With it,
+a file of another size (a UHD and an HD version) gets the region scaled to its size; without
+it the numbers are used as they are. Per-finding waivers record the size themselves. A file
+with region waivers is written as `waiver_version: 3`, which older cmr versions refuse to read
+(instead of silently waiving the whole check). Cost: about 1 s per waived finding at HD, about
+3 s at UHD. Limits: a box that moved to another place is a new finding (the waiver turns
+stale); a defect that grew far beyond the waived box is a new finding too.
 
 ### Category waivers
 
@@ -1746,12 +1779,14 @@ waivers: waivers.yaml (1 added, 3 total)
 
 | option | meaning |
 |---|---|
-| `--category CHECK_ID` | a `video.*` or `audio.*` check |
+| `--category CHECK_ID` | a `video.*`, `comp.*` or `audio.*` check |
 | `--max-severity info\|warn\|fail` | required ceiling, compared with the ORIGINAL severity: a sharp blanking FAIL is not waived by a `warn` ceiling |
 | `--class KIND` | only this class: `edge`, `dark_edge`, `matte` (blanking); `integrated`, `true_peak`, `lra` (loudness) |
 | `--edge top\|bottom\|left\|right` | video checks |
 | `--channel C` | audio checks, 1-based |
 | `--frames A-B` | only inside this file frame range |
+| `--region x,y,w,h` | only findings whose box lies mostly inside this picture region (pixels, from the top-left; checks that report a box) |
+| `--raster WxH` | with `--region`: the frame size the region refers to (scaled for other sizes) |
 | `--reason`, `--expires`, `-o` | as above |
 
 In the report, category-waived findings are one line per waiver:
