@@ -21,7 +21,10 @@ SPEC_SCHEMA = {
             "naming_pattern": {"type": "string"},
             # Python regex, re.fullmatch on the file NAME; named group `version` (digits) is
             # what job.yaml `input: {pick: latest}` sorts by. Only one of the three keys.
-            "filename_regex": {"type": "string", "minLength": 1}}},
+            "filename_regex": {"type": "string", "minLength": 1},
+            # Python regex, re.fullmatch on a version FOLDER name, with a named group
+            # `version` (digits): what job.yaml `input: {kind: sequence, pick: latest}` sorts by
+            "folder_regex": {"type": "string", "minLength": 1}}},
         "video": {"type": "object", "properties": {
             "width": _opt_int,          # null = not specified, not checked (also below)
             "height": _opt_int,
@@ -79,7 +82,10 @@ JOB_SCHEMA = {
             "properties": {
                 "folder": {"type": "string", "minLength": 1},
                 "pattern": {"type": "string", "minLength": 1, "pattern": "^[^/]+$"},
-                "pick": {"enum": ["latest"]}}},
+                "pick": {"enum": ["latest"]},
+                # file (default): candidates are files; sequence: candidates are version
+                # SUBFOLDERS holding one image sequence each (version from job.folder_regex)
+                "kind": {"enum": ["file", "sequence"]}}},
         # D38: extra inputs for the analysis checks (all optional; paths like the others,
         # relative to the job file, must exist). mattes = EXR sequences paired by frame number.
         "inputs": {
@@ -259,6 +265,8 @@ REPORT_SCHEMA = {
                       "folder": {"type": "string"}, "pattern": {"type": "string"},
                       "pick": {"enum": ["latest"]}, "picked": {"type": "string"},
                       "version": {"type": "integer"},
+                      "kind": {"enum": ["file", "sequence"]},   # optional: sequence = version folders
+                      "sequence": {"type": "string"},          # the picked folder's sequence (name.####.exr)
                       "conforming": {"type": "integer", "minimum": 1},
                       "notices": {"type": "array", "items": {
                           "type": "object", "required": ["severity", "file", "message"],

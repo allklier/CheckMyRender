@@ -58,7 +58,7 @@ def test_version_single_sourced():
     py = tomllib.loads((ROOT / "pyproject.toml").read_text())
     assert "version" not in py["project"] and "version" in py["project"]["dynamic"]
     assert py["tool"]["setuptools"]["dynamic"]["version"] == {"attr": "cmr.__version__"}
-    assert re.fullmatch(r"\d+\.\d+\.\d+", cmr.__version__)
+    assert re.fullmatch(r"\d+\.\d+\.\d+(\.dev\d+)?", cmr.__version__)   # releases X.Y.Z; unreleased main X.Y.Z.devN (PEP 440)
 
 
 # --- 2. strict params -----------------------------------------------------------------------

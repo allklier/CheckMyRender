@@ -1,0 +1,9 @@
+#!/bin/bash
+# Fake bubblewrap (D40): records its arguments, then runs the command after `--` unchanged
+# (no sandbox). FAKE_BWRAP_FAIL=1: fails like a machine without user namespaces.
+echo "bwrap $*" >>"$FAKE_CALLS"
+if [ "${1:-}" = --version ]; then echo "bubblewrap 0.6.3"; exit 0; fi
+if [ -n "${FAKE_BWRAP_FAIL:-}" ]; then echo "bwrap: setting up uid map: Permission denied" >&2; exit 1; fi
+while [ $# -gt 0 ] && [ "$1" != -- ]; do shift; done
+shift
+exec "$@"

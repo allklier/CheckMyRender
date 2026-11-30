@@ -215,6 +215,19 @@ tags on a picture-only spec with final/review/release-based profiles),
 --job` picks v04 and lists the two non-conforming names (exit 1), a conforming v05 takes over,
 clean folder exit 0, FILE argument wins + mismatch WARN text, no conforming file exit 3).
 
+Version folders (`input: kind: sequence`): `tests/unit/test_job_input_folders.py` (header-only
+EXR frames from `tests/unit/exr_bytes.py`: highest version folder, files/dot-folders ignored,
+notices for empty / several-sequence / non-matching folders and a folder-vs-file version
+mismatch, config errors, schemas + report 1.6 `input.kind/sequence` + console line, and one
+end-to-end `cmr check --job` on two tiny ffmpeg-made EXR version folders).
+
+## Protected read-only roots (D40) - tests
+`tests/unit/test_protect.py` and the D40 block at the end of `tests/installer/test_installer.py`.
+Only LOCAL temp folders are ever used as protected roots; real-bwrap tests skip when bwrap or
+user namespaces are missing (they run on the dev machine: bubblewrap 0.9.0). Never point a
+test at a network mount. `CMR_DEV_ALLOW_UNSANDBOXED=1` is set only inside tests that need cmr
+to run with a writable "protected" folder (guards).
+
 ## Sequences, analysis tier, job inputs (D5, D39, D38) - tests
 - `tests/unit/test_sequence.py` (no decode): EXR header reader on header-only files from
   `tests/unit/exr_bytes.py` (fields, BCD timecode, bad magic, cut short, long header) and on an
