@@ -136,9 +136,10 @@ def test_version_from_the_version_folder(media, tmp_path):
 
 @pytest.mark.slow
 def test_comp_job_template_set_end_to_end(media, tmp_path):
-    """templates/comp_job as a user would fill it in: the latest version folder picked by
-    `input:`, a JPEG offline sequence with offset, an EXR matte with offset 1. Every check of
-    the shipped profile runs or SKIPs (analysis tier missing) without ERROR; the clean slate
+    """templates/comp_job as a user would fill it in: one production job file with {shot}
+    paths and a shot list row (frames 12, handles 8/8 = offline offset 8), the latest version
+    folder picked by `input:`, a JPEG offline sequence, an EXR matte with offset 1. Every check
+    of the shipped profile runs or SKIPs (analysis tier missing) without ERROR; the clean slate
     passes."""
     import numpy as np
     from PIL import Image
@@ -161,27 +162,31 @@ def test_comp_job_template_set_end_to_end(media, tmp_path):
             (src.parent / f"XYZ_010_020_v008.{n + 1:04d}.exr").read_bytes())
     spec = yaml.safe_load((job_dir / "spec_comp_exr.yaml").read_text())
     spec["video"].update(width=1920, height=1080)
-    spec["timing"]["program_duration_frames"] = 12
+    assert "program_duration_frames" not in spec["timing"]      # per shot, from shots.csv
     (job_dir / "spec_comp_exr.yaml").write_text(yaml.safe_dump(spec))
+    (job_dir / "shots.csv").write_text("shot,frames,handles,type,notes\nXYZ_010_020,12,8/8,,\n"
+                                       "XYZ_010_030,,8/8,,not rendered yet\n")
     job = yaml.safe_load((job_dir / "job.yaml").read_text())
+    assert job["shots"] == "shots.csv" and job["input"]["pattern"] == "{shot}_v*"
     job["input"]["folder"] = str(full)
-    job["inputs"]["offline"]["file"] = str(tmp_path / "ref" / "XYZ_010_020_ref####.jpg")
+    job["inputs"]["offline"]["file"] = str(tmp_path / "ref" / "{shot}_ref####.jpg")
     job["inputs"]["mattes"][0].update(folder=str(tmp_path / "mattes"), channel="R")
     for k, src_plate in enumerate(job["inputs"]["sources"]):     # D41 plates: the render's frames
         pd = tmp_path / "plates" / f"E0{k + 1}"
         pd.mkdir(parents=True)
         for n in range(1001, 1013):
             os.link(src.parent / f"XYZ_010_020_v008.{n:04d}.exr", pd / f"XYZ_010_020_E0{k + 1}_v000.{n:04d}.exr")
-        src_plate["file"] = str(pd / f"XYZ_010_020_E0{k + 1}_v000.####.exr")
+        src_plate["file"] = str(pd / f"{{shot}}_E0{k + 1}_v000.####.exr")
     job["inputs"]["offline"]["matte"] = "none"        # the stand-in offline is a flat grey frame
     (job_dir / "job.yaml").write_text(yaml.safe_dump(job))
     prof = yaml.safe_load((job_dir / "profile_comp_qc.yaml").read_text())
     for k in ("slate.present", "slate.consistency", "slate.content"):
         prof["checks"][k]["tesseract"] = TESS
     (job_dir / "profile_comp_qc.yaml").write_text(yaml.safe_dump(prof))
-    main(["check", "--job", str(job_dir / "job.yaml")])
-    rep = json.loads((job_dir / "reports" / "cmr_report_latest.json").read_text())
-    assert rep["input"]["version"] == 8
+    main(["check", "--job", str(job_dir / "job.yaml"), "--shot", "XYZ_010_020"])
+    rep = json.loads((job_dir / "reports" / "XYZ_010_020" / "cmr_report_latest.json").read_text())
+    assert rep["input"]["version"] == 8 and rep["summary"]["shot"] == "XYZ_010_020"
+    assert rep["spec"]["job"]["path"] == str(job_dir / "job.yaml")
     fs = rep["files"][0]["findings"]
     assert not [f for f in fs if f["severity"] == "ERROR"], [(f["check_id"], f["message"]) for f in fs
                                                               if f["severity"] == "ERROR"]
@@ -190,3 +195,5 @@ def test_comp_job_template_set_end_to_end(media, tmp_path):
     assert {"slate.present", "slate.content", "offline.colour", "inputs.matte_offset",
             "comp.dark_fringe", "sequence.frames", "filename", "offline.matte", "offline.content",
             "source.colour", "inputs.source_offset"} <= ran
+    sev = {f["check_id"]: f["severity"] for f in fs}
+    assert sev["timing.frame_count"] == "PASS"                   # 12 from the shot list row

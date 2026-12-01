@@ -23,5 +23,8 @@ timing:
     - {type: slate, frames: 1}
     - {type: program}
   tail_layout: []
-  # REQUIRED on every shot job (catches aborted renders; profile timing.frame_count tolerance 0):
-  program_duration_frames: 151      # picture frames without the slate
+  # The expected picture frame count (without the slate) is REQUIRED on every shot: it catches
+  # aborted renders (profile timing.frame_count, tolerance 0). With a shot list it comes from
+  # shots.csv `frames` per shot, so it is NOT set here (both set = config error). A job file
+  # without a shot list sets it here:
+  # program_duration_frames: 151
