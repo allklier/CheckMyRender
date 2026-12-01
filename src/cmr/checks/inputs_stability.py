@@ -14,7 +14,8 @@ Findings per matte: one WARN (default severity) per flicker track (frames = REND
 the timecode is the render's; evidence[0].bbox/raster in the MATTE's native pixels, the
 spatial-waiver contract), INFO when more tracks exceed the budget, and one summary line (PASS
 when nothing was found) with the per-frame series (coverage, mean alpha, soft share, opacity
-ratio to the previous frame). Analysis tier: numpy, OpenCV, OpenImageIO; off in stock profiles.
+ratio to the previous frame, soft-area jitter) and the shot's median soft-area jitter (a matte
+that is noisy everywhere shows there even below the finding threshold). Analysis tier: numpy, OpenCV, OpenImageIO; off in stock profiles.
 """
 from __future__ import annotations
 
@@ -164,14 +165,16 @@ class MatteStability(AnalysisCheck):
                                      0.0, [{"kind": "over_budget", "count": len(over), **info}]))
             fr = sorted(series)
             ser = {"frames": fr}
-            for key in ("coverage", "mean", "soft", "ratio"):
+            for key in ("coverage", "mean", "soft", "ratio", "soft_jitter"):
                 ser[key] = [series[i].get(key) for i in fr]
             gs = [abs(series[i]["g"]) for i in fr if series[i].get("g") is not None]
+            sj = [series[i]["soft_jitter"] for i in fr if series[i].get("soft_jitter") is not None]
             out.append(Candidate(self.id, 0, fr[0] if fr else start, fr[-1] if fr else start, 0.0, [{
                 "kind": "summary", "frames_analysed": len(fr), "segments": len(segs),
                 "findings": len(kept) + len(pumping), "absorbed_global_frames": absorbed,
                 "global_change_pct_median": round(100 * float(np.median(gs)), 3) if gs else None,
                 "global_change_pct_max": round(100 * float(np.max(gs)), 3) if gs else None,
+                "soft_jitter_pct_median": round(100 * float(np.median(sj)), 3) if sj else None,
                 "series": ser, **info}]))
         return out
 
@@ -210,7 +213,8 @@ class MatteStability(AnalysisCheck):
                 n = e["findings"]
                 msg = (f"{who}: {e['frames_analysed']} frame(s) in {e['segments']} segment(s) "
                        f"analysed; largest frame-to-frame opacity flicker "
-                       f"{e['global_change_pct_max']} %; " if e["frames_analysed"] else
+                       f"{e['global_change_pct_max']} %, median soft-area jitter "
+                       f"{e['soft_jitter_pct_median']} %; " if e["frames_analysed"] else
                        f"{who}: no run of 3 frames with a matte to analyse; ")
                 msg += "no flicker found" if not n else f"{n} flicker finding(s)"
                 out.append(ctx.finding(msg, Severity.PASS if not n else Severity.INFO, **kw))

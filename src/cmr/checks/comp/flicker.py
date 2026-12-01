@@ -39,9 +39,18 @@ class FlickerCfg:
     flow_width: int = 960          # px: DIS flow on a box-reduced copy this wide
     flow_preset: int = 2           # cv2.DISOPTICAL_FLOW_PRESET_MEDIUM
     preblur: float = 1.0           # working px: Gaussian on every frame before comparing
+    envelope_frac: float = 0.0     # local: anchors' min/max within this x width (0 = pointwise)
+    soft_unc: bool = False         # soft: subtract the flow uncertainty (it holds the anchors' own
+                                   # noise, so it hides the noise being measured)
     consistency: float = 1.0       # deviation must exceed this x the warped anchors' disagreement
     support: float = 0.1           # alpha: pixels that belong to the matte for the global ratio
     min_support_px: int = 64       # working px: fewer = no global value for that frame
+    global_min_tiles: float = 4.0  # global: a matte smaller than this many tiles has no global
+                                   # value (an element entering; a small element's pulse is local)
+    motion_frac: float = 0.02      # local/soft x 1 / (1 + (m / m0)^4), m0 = this x the matte
+                                   # width, m = tile-scale motion to/from the neighbours
+    motion_reach: float = 0.08     # the largest motion within this x width counts
+    frame_motion_frac: float = 0.04  # x 1 / (1 + (p95 frame motion / (this x width))^4)
     soft_lo: float = 0.05
     soft_hi: float = 0.95
     min_soft_share: float = 0.15   # soft: share of soft pixels near a point to measure it there
@@ -62,13 +71,13 @@ THRESHOLDS = {"global": 2.0, "local": 6.0, "soft": 5.0, "pumping": 1.5}
 # --- flow and anchors ----------------------------------------------------------------------
 def flow_alpha(a_from, a_to, cfg: FlickerCfg):
     """Dense flow (working px) mapping each pixel of `a_from` to its place in `a_to`: OpenCV DIS
-    (calc(I0, I1, flow), 8-bit single channel) on the alpha clipped to 0..1, box-reduced to
+    (calc(I0, I1, flow), 8-bit single channel) on the alpha scaled to its own peak, box-reduced to
     `flow_width`, upsampled."""
     import cv2
     H, W = a_from.shape
     s = min(1.0, cfg.flow_width / W)
-    a8 = (np.clip(a_from, 0, 1) * 255).astype(np.uint8)
-    b8 = (np.clip(a_to, 0, 1) * 255).astype(np.uint8)
+    a8 = (np.clip(a_from / _peak(a_from), 0, 1) * 255).astype(np.uint8)
+    b8 = (np.clip(a_to / _peak(a_to), 0, 1) * 255).astype(np.uint8)
     if s < 1:
         size = (int(round(W * s)), int(round(H * s)))
         a8 = cv2.resize(a8, size, interpolation=cv2.INTER_AREA)
@@ -79,17 +88,47 @@ def flow_alpha(a_from, a_to, cfg: FlickerCfg):
     return f
 
 
+def _inside(flow, margin=1):
+    """Pixels whose flow target lies inside the frame by `margin` px: content entering across
+    the frame edge has no anchor, and DIS is weak at the border."""
+    H, W = flow.shape[:2]
+    x = np.arange(W, dtype=np.float32)[None, :] + flow[..., 0]
+    y = np.arange(H, dtype=np.float32)[:, None] + flow[..., 1]
+    return (x >= margin) & (x <= W - 1 - margin) & (y >= margin) & (y <= H - 1 - margin)
+
+
+def _peak(a):
+    """The matte's 99th percentile over its support (min 0.05): each frame is brought to full
+    level before the flow, so a fade does not break DIS's brightness constancy."""
+    v = a[::4, ::4]
+    v = v[v > 0.02]
+    return max(float(np.percentile(v, 99)), 0.05) if v.size else 1.0
+
+
 def anchors_at(a_p, a_n, flow, tau):
     """The two anchors warped onto the frame at fraction tau (0 < tau < 1) between them."""
     return warp(a_p, -tau * flow), warp(a_n, (1.0 - tau) * flow)
 
 
-def both_sides(a, wp, wn):
-    """Signed distance of `a` to the nearer of two values when it lies above both (+) or below
-    both (-); 0 between them (monotone change)."""
-    dp, dn = a - wp, a - wn
-    same = (dp > 0) & (dn > 0) | (dp < 0) & (dn < 0)
-    return np.where(same, np.sign(dp) * np.minimum(np.abs(dp), np.abs(dn)), 0.0).astype(np.float32)
+def both_sides(a, *refs):
+    """Signed distance of `a` to the nearest of the reference values when it lies above all of
+    them (+) or below all (-); 0 when it lies between (a monotone change)."""
+    lo = np.minimum.reduce(refs)
+    hi = np.maximum.reduce(refs)
+    return np.where(a < lo, a - lo, np.where(a > hi, a - hi, 0.0)).astype(np.float32)
+
+
+def beyond_envelope(a, wp, wn, cfg: FlickerCfg):
+    """Like both_sides, against each anchor's local ENVELOPE (min / max within a square of
+    radius `envelope_frac` x width): a dip must lie below every value either anchor has nearby,
+    a pop above. A fast small object (a car, a hand) that the flow missed is then explained by
+    its own value a few px away; a dip inside a solid area is not."""
+    import cv2
+    r = max(1, int(round(cfg.envelope_frac * a.shape[1])))
+    ker = np.ones((2 * r + 1, 2 * r + 1), np.uint8)
+    lo = np.minimum(cv2.erode(wp, ker), cv2.erode(wn, ker))
+    hi = np.maximum(cv2.dilate(wp, ker), cv2.dilate(wn, ker))
+    return np.where(a < lo, a - lo, np.where(a > hi, a - hi, 0.0)).astype(np.float32)
 
 
 def shrink_by(d, unc):
@@ -113,7 +152,7 @@ def global_ratio(a, wp, wn, unc, cfg: FlickerCfg):
     next anchor): medians of a / anchor over the matte's support where the flow is trusted (both
     anchors > `support`, uncertainty < 0.05). Nones when that area is too small."""
     sup = (np.minimum(wp, wn) > cfg.support) & (unc < 0.05)
-    if int(sup.sum()) < cfg.min_support_px:
+    if int(sup.sum()) < max(cfg.min_support_px, cfg.global_min_tiles * (cfg.tile / cfg.scale) ** 2):
         return None, None, None
     rp = float(np.median(a[sup] / wp[sup]))
     rn = float(np.median(a[sup] / wn[sup]))
@@ -152,33 +191,44 @@ def analyse_run(alphas, cfg: FlickerCfg, flow=None):
     back = warp(a_n, flow)
     k = level_ratio(a_p, back, cfg)                 # anchors' opacity ratio (a fade: != 1)
     rt = np.abs(a_p - k * back)
+    edge = max(1, int(round(0.5 * cfg.tile / cfg.scale)))      # half a tile at the frame edge
     per, gs, ratio = [], [], None
     for j, a in enumerate(run):
         tau = (j + 1) / (w + 1)
         wp, wn = anchors_at(a_p, a_n, flow, tau)
         unc = cfg.consistency * (np.abs(wp - k * wn) + warp(rt, -tau * flow))
+        # content that comes from outside the frame (entering across the edge) has no anchor
+        ins = _inside(-tau * flow, edge) & _inside((1.0 - tau) * flow, edge)
+        unc = np.where(ins, unc, 1.0)
         g, rp, rn = global_ratio(a, wp, wn, unc, cfg)
         gs.append(g)
         if j == 0:
             ratio = rp
-        per.append((a, wp, wn, unc, tau, rp or 1.0, rn or 1.0))
+        per.append((a, wp, wn, unc, tau, rp or 1.0, rn or 1.0, ins))
     if any(g is None for g in gs) or not (all(g > 0 for g in gs) or all(g < 0 for g in gs)):
         g_run = 0.0
     else:
         g_run = float(np.sign(gs[0]) * min(abs(g) for g in gs))
     devs, soft = [], None
-    for a, wp, wn, unc, tau, rp, rn in per:
+    for a, wp, wn, unc, tau, rp, rn, ins in per:
         ac = a / (1.0 + g_run)                     # the global part divided out
-        devs.append(shrink_by(both_sides(ac, wp, wn), unc))
+        if cfg.envelope_frac > 0:
+            devs.append(shrink_by(beyond_envelope(ac, wp, wn, cfg), unc))
+        else:
+            # references: both warped anchors AND both anchors as they are (unmoved): a frame
+            # that holds (a duplicate, stuttering motion) equals an unmoved anchor and is not
+            # flicker even though linear motion would have moved it
+            devs.append(shrink_by(both_sides(ac, wp, wn, a_p, a_n), unc))
         if w == 1:
             # shape residual: each anchor brought to THIS frame's opacity level first (a fade
             # or this frame's own global change does not count), distance to the NEARER one
-            # (a flickering neighbour does not count)
-            d = np.minimum(np.abs(a - wp * rp), np.abs(a - wn * rn))
-            mask = (np.minimum(wp, wn) > cfg.soft_lo) & (np.maximum(wp, wn) < cfg.soft_hi)
-            soft = (np.maximum(d - unc, 0.0).astype(np.float32), mask)
+            # (a flickering neighbour does not count); the unmoved anchors count too (holds)
+            d = np.minimum.reduce([np.abs(a - wp * rp), np.abs(a - wn * rn),
+                                   np.abs(a - a_p * rp), np.abs(a - a_n * rn)])   # + holds
+            mask = (np.minimum(wp, wn) > cfg.soft_lo) & (np.maximum(wp, wn) < cfg.soft_hi) & ins
+            soft = (np.maximum(d - (unc if cfg.soft_unc else 0.0), 0.0).astype(np.float32), mask)
     S = run_min(devs)
-    return {"g": g_run, "maps": [S] * w, "soft": soft, "ratio": ratio, "w": w}
+    return {"g": g_run, "maps": [S] * w, "soft": soft, "ratio": ratio, "w": w, "flow": flow}
 
 
 def smooth(x, cfg: FlickerCfg):
@@ -265,7 +315,8 @@ def _preblur(a, cfg: FlickerCfg):
 def analyse_segment(frames, read, cfg: FlickerCfg):
     """frames = consecutive frame numbers of one shot with a matte each; read(f) -> working-res
     alpha (float32, clipped by the caller). -> dict(regions [core.Region per kind], series {frame:
-    {coverage, mean, soft, ratio, g}}, pumping [events]). Runs need both anchors inside the
+    {coverage, mean, soft, ratio, g, soft_jitter}}, pumping [events]). soft_jitter = mean soft
+    residual over all soft pixels of the frame (alpha units). Runs need both anchors inside the
     segment; the first and last frame have no verdict."""
     thr = {k: cfg.thresholds[k] / 100.0 for k in KINDS}
     buf = {}
@@ -290,6 +341,7 @@ def analyse_segment(frames, read, cfg: FlickerCfg):
         return buf[f]
 
     regions = []
+    mot = {}                    # frame -> motion per frame (working px), from its anchor flow
     for i in range(1, n - 1):
         f = frames[i]
         for w in range(1, cfg.max_run + 1):
@@ -298,9 +350,16 @@ def analyse_segment(frames, read, cfg: FlickerCfg):
             seq = [get(frames[k]) for k in range(i - 1, i + w + 1)]
             res = analyse_run(seq, cfg)
             if w == 1:
+                # motion of frame f from the flow f-1 -> f+1 (frame f itself not used: a flicker
+                # bends a flow computed through it, DIS "explains" a dip by pulling content in)
+                fl = res["flow"]
+                mot[f] = (0.5 * np.hypot(fl[..., 0], fl[..., 1])).astype(np.float32)
                 series[f]["ratio"] = None if res["ratio"] is None else round(res["ratio"], 6)
                 series[f]["g"] = round(res["g"], 6)
                 soft[f] = soft_map(*res["soft"], cfg)
+                sr, sm = res["soft"]
+                series[f]["soft_jitter"] = round(float(sr[sm].mean()), 6) if sm.sum() >= \
+                    cfg.min_support_px else None
             for j in range(w):
                 fj = frames[i + j]
                 if abs(res["g"]) > best_g.get(fj, (0.0,))[0]:
@@ -314,29 +373,65 @@ def analyse_segment(frames, read, cfg: FlickerCfg):
                     best_local[fj] = (lm, np.full(lm.shape, w, np.uint8))
         # frame f is final once every run containing it has been analysed (runs start <= f)
         regions += _frame_regions(f, best_local.pop(f), soft.pop(f, None), best_g.pop(f, None),
-                                  supports, cfg, thr)
+                                  supports, cfg, thr, mot.pop(f))
         buf.pop(frames[i - 1], None)
     pumping = pumping_events(frames, series, supports, cfg)
     return {"regions": regions, "series": series, "pumping": pumping}
 
 
-def _frame_regions(f, local, softm, g, supports, cfg, thr):
+def motion_factor(mot, cfg: FlickerCfg):
+    """Per pixel 1 / (1 + (m / m0)^4): m = the largest tile-mean motion (native px per frame,
+    from the flow previous -> next frame, which does not use the frame itself) within
+    `motion_reach` x width, m0 = `motion_frac` x width.
+    An area near something that moves fast (an element passing through, a pan, traffic) changes
+    in place for reasons the anchor flow cannot follow (DIS on the matte fails beyond a few % of
+    the width over 2-4 frames, and where it fails it reports SMALL flow, so the neighbourhood's
+    motion counts); flicker is change WITHOUT motion. A whole-frame factor on the frame's 95th
+    percentile motion (`frame_motion_frac`) covers frames in turmoil, where DIS fails in large
+    parts of the frame."""
+    import cv2
+    h, w = mot.shape
+    t = max(1, int(round(cfg.tile / cfg.scale)))
+    bh, bw = -(-h // t), -(-w // t)
+    pad = np.zeros((bh * t, bw * t), np.float32)
+    pad[:h, :w] = mot
+    blocks = pad.reshape(bh, t, bw, t).mean(axis=(1, 3))
+    r = max(0, int(round(cfg.motion_reach * w / t)))
+    if r:
+        blocks = cv2.dilate(blocks, np.ones((2 * r + 1, 2 * r + 1), np.uint8))
+    m = np.repeat(np.repeat(blocks, t, 0), t, 1)[:h, :w] * cfg.scale
+    m0 = cfg.motion_frac * w * cfg.scale
+    # a frame in turmoil (fast pan, a large element rushing through): trusted less everywhere
+    mf = float(np.percentile(mot, 95)) * cfg.scale
+    ff = 1.0 / (1.0 + (mf / (cfg.frame_motion_frac * w * cfg.scale)) ** 4)
+    return (ff / (1.0 + (m / m0) ** 4)).astype(np.float32), m
+
+
+def _frame_regions(f, local, softm, g, supports, cfg, thr, mot=None):
     out = []
     if g is not None and g[0] >= thr["global"] and supports.get(f):
         out.append(Region(f, supports[f], 0, round(100 * g[0], 3), round(100 * g[0], 3),
                           {"kind": "global", "sign": "dip" if g[1] < 0 else "pop",
                            "opacity_change": round(g[1], 4), "run_frames": int(g[2])}, {}))
     lm, wmap = local
-    loc = regions_of(f, lm, thr["local"], "local", cfg)
+    fac, m = motion_factor(mot, cfg) if mot is not None else (1.0, None)
+    loc = regions_of(f, lm * fac, thr["local"], "local", cfg)
     for r in loc:
         x, y, w, h = (int(round(v / cfg.scale)) for v in r.bbox)
         sub = wmap[y:y + max(h, 1), x:x + max(w, 1)]
         r.features["run_frames"] = int(np.bincount(sub.ravel()).argmax()) if sub.size else 1
+        if m is not None:
+            r.features["motion_px"] = round(float(np.median(m[y:y + max(h, 1), x:x + max(w, 1)])), 2)
     out += loc
     if softm is not None:
         # soft flicker where no local (coherent) flicker was found
         mask = np.abs(lm) >= thr["local"] / 2
-        out += regions_of(f, np.where(mask, 0.0, softm), thr["soft"], "soft", cfg, signed=False)
+        srs = regions_of(f, np.where(mask, 0.0, softm) * fac, thr["soft"], "soft", cfg, signed=False)
+        for r in srs:
+            if m is not None:
+                x, y, w, h = (int(round(v / cfg.scale)) for v in r.bbox)
+                r.features["motion_px"] = round(float(np.median(m[y:y + max(h, 1), x:x + max(w, 1)])), 2)
+        out += srs
     return out
 
 

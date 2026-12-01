@@ -198,7 +198,7 @@ def main():
     if args.sweep:
         amounts = {"global": [0.01, 0.02, 0.03, 0.05], "local": [0.05, 0.1, 0.2, 0.3],
                    "soft": [0.02, 0.03, 0.05, 0.08], "pumping": [0.02, 0.03, 0.05, 0.08]}
-        for name in [b for b in bases if not b.startswith("syn_fast")]:
+        for name in [b for b in ("syn_move_1", "syn_sway_1", "key_farm", "key_plate7") if b in clean]:
             al, meta = clean[name]
             for defect, amts in amounts.items():
                 for amt in amts:
