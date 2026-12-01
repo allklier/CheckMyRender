@@ -114,3 +114,22 @@ def test_end_to_end_configured_unconfigured_wrong(slated):
     assert f["severity"] == "WARN" and "configured frame offset +0 but the pictures show +1" \
         in f["message"], f["message"]
     assert rc == 1
+
+
+@pytest.mark.smoke
+def test_samples_avoid_input_ends():
+    """Regression (real job 2026-12-01): a plate numbered exactly like the program (1001-1151 for
+    render 1001-1151) was "not measurable" in fast mode, because the two samples were the
+    program's first and last frames, where the +-search window runs off the plate's ends."""
+    from types import SimpleNamespace as NS
+    from cmr.checks.inputs_offset import SourceOffset, covered
+    frames = NS(available=list(range(152)), count=152)           # file 0 = slate, 1..151 picture
+    ctx = NS(params={}, quality="fast", timeline=NS(program_start=1, program_end=151))
+    plate = MatteInput("f", "p.####.exr", offset=0)
+    seq = _Seq(1001, 151)                                         # 1001..1151
+    ok = covered(1000, plate, seq, 3)
+    old = SourceOffset()._samples(ctx, frames)
+    assert old == [1, 151] and not any(ok(i) for i in old)       # what failed before
+    new = SourceOffset()._samples(ctx, frames, ok)
+    assert len(new) == 2 and all(ok(i) for i in new)
+    assert new == [4, 148]

@@ -115,6 +115,13 @@ def measure(frames, final_numbers, matte, mseq, msrc, samples, search, width, mi
     return out
 
 
+def covered(first, inp, seq, search):
+    """ok(i) for _samples: render file frame i has an input frame for every candidate offset."""
+    centre = inp.offset or 0
+    return lambda i: all((first + i - d) in seq.names
+                         for d in range(centre - search, centre + search + 1))
+
+
 @register
 class MatteOffset(AnalysisCheck):
     id = "inputs.matte_offset"
@@ -131,12 +138,18 @@ class MatteOffset(AnalysisCheck):
 
     frames_default = DEFAULTS["frames"]
 
-    def _samples(self, ctx, frames):
+    def _samples(self, ctx, frames, ok=None):
+        """Evenly spaced program frames; with `ok`, only render file frames i for which ok(i)
+        (every candidate input frame exists). Without that filter the program's first and last
+        frames were always sampled, and on an input that covers exactly the program the +-search
+        window runs off its ends there: every sample was dropped ("not measurable")."""
         n = ctx.params.get("frames", self.frames_default[ctx.quality])
         tl = ctx.timeline
         a = tl.program_start if tl.program_start is not None else 0
         b = tl.program_end if tl.program_end is not None else frames.count - 1
         avail = [i for i in frames.available if a <= i <= b] or list(frames.available)
+        if ok is not None:
+            avail = [i for i in avail if ok(i)] or avail
         samples = [avail[round(k * (len(avail) - 1) / max(1, n - 1))] for k in range(min(n, len(avail)))]
         return sorted(set(samples))
 
@@ -146,13 +159,14 @@ class MatteOffset(AnalysisCheck):
 
     def analyse(self, ctx, frames):
         p = ctx.params
-        samples = self._samples(ctx, frames)
         out = []
         for idx, m in enumerate(ctx.inputs.mattes):
             mseq = m.sequence()
             # render "numbers" as MatteInput.pair counts them: an EXR final its frame numbers,
             # a movie final file frame i = matte first + i at offset 0
             first = ctx.media.sequence.first if ctx.media.kind == "sequence" else mseq.first
+            samples = self._samples(ctx, frames, covered(first, m, mseq,
+                                                         p.get("search", DEFAULTS["search"])))
             res = measure(frames, lambda i, f=first: f + i, m, mseq, m.frames(), samples,
                           p.get("search", DEFAULTS["search"]), p.get("width", DEFAULTS["width"]),
                           p.get("min_margin", DEFAULTS["min_margin"]))
@@ -274,12 +288,13 @@ class SourceOffset(MatteOffset):
         p = ctx.params
         width = p.get("width", DEFAULTS["width"])
         out = []
-        samples = self._samples(ctx, frames)
         for idx, s in enumerate(ctx.inputs.sources):
             sseq = s.sequence()
             ssrc = s.frames()
             space = _space(ctx, s)
             first = ctx.media.sequence.first if ctx.media.kind == "sequence" else sseq.first
+            samples = self._samples(ctx, frames, covered(first, s, sseq,
+                                                         p.get("search", DEFAULTS["search"])))
 
             def read_ll(k, ssrc=ssrc, space=space):
                 from .source.colour import log_luma, to_linear
