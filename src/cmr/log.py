@@ -218,6 +218,40 @@ def setup(level: str | None = None, log_file: str | None = None,
     return path
 
 
+def worker_state() -> dict:
+    """What a worker process (cmr check --jobs N) needs to log like this process: level, file,
+    privacy, salt, run id and the private strings registered so far."""
+    return {"state": dict(_state), "registry": dict(_registry)}
+
+
+def setup_worker(ws: dict) -> None:
+    """setup() for a worker process: the SAME log file, run id, level, privacy and salt as the
+    parent, and NO rotation (the parent rotated at start; a worker rotating would move the file
+    under the parent's open fd). Lines differ by pid (the `[pid/tid]` field)."""
+    for h in ROOT.handlers[:]:
+        ROOT.removeHandler(h)
+        h.close()
+    ROOT.addHandler(logging.NullHandler())
+    _state.update(ws["state"])
+    _registry.clear()
+    _registry.update(ws["registry"])
+    _pattern[0] = None
+    level = LEVELS.get(_state["level"])
+    if level is None:
+        ROOT.setLevel(100)
+        return
+    h = None
+    if _state["path"] is not None:
+        with contextlib.suppress(OSError):
+            h = _AppendHandler(Path(_state["path"]))
+    if h is None:                       # parent logs to stderr (unwritable log dir)
+        h = _StderrHandler(sys.stderr)
+        h.setLevel(logging.WARNING)
+    h.setFormatter(_Formatter())
+    ROOT.addHandler(h)
+    ROOT.setLevel(level)
+
+
 def run_id() -> str:
     """Id of this invocation (the `run=` field of every line; '-' before setup())."""
     return _state["run"]

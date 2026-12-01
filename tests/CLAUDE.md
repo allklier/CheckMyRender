@@ -358,3 +358,12 @@ with `-o`; ~1 s).
   [--json OUT]` (CACHE outside the repo: clean mattes as float16 .npy, ~200 MB per shot; stock
   keys need CMR_COMP_STOCK / CMR_COMP_PLATE7, `--no-plates` without); results in
   src/cmr/checks/comp/CLAUDE.md "inputs.matte_stability".
+
+## Parallel shots (`cmr check --jobs N`) - tests
+`tests/unit/test_batch.py` (smoke: cpus // N per worker, thread env keeps user-set variables,
+`--jobs 0/-1/x` = exit 3, `log.setup_worker` appends to the same file with the same run id and
+redaction registry and never rotates), `tests/test_shot_list_media.py` parallel tests (smoke:
+`--all-shots --jobs 2` gives byte-identical reports and the same BATCH lines as the sequential
+run, a shot with a missing render is a config error for that shot only; one log file, one run
+id, two worker pids, no rotated file). Workers are spawned: they need `PYTHONPATH=src` (inherited
+from the test environment) to import cmr.

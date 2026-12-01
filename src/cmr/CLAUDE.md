@@ -412,6 +412,40 @@ class DarkFringe(AnalysisCheck):
   overwrite job.yaml/shots.csv; `protect.guard_output` on both targets. Tests:
   `tests/unit/test_shot_list.py`, `tests/unit/test_job_init.py`, `tests/test_shot_list_media.py`.
 
+### Parallel shots (`cmr check --jobs N`, 2026-12-01) - `batch.py`
+- `--jobs N` (int >= 1, default 1; usage error exit 3 otherwise) applies to `--shots` /
+  `--all-shots` only (with one run it prints a note and checks normally). N = 1 (or one shot)
+  is exactly the old sequential loop. N > 1: `batch.run_parallel` = ProcessPoolExecutor with
+  the **spawn** context (no fork: torch/OpenCV/OIIO thread pools; `python -m cmr` is safe
+  because multiprocessing never re-runs a `*.__main__` module in a spawned child:
+  multiprocessing/spawn.py line 256, Python 3.12.16), min(N,
+  shots) workers, each shot = `cli.check_one` on its own Namespace copy (`thread_cap` set).
+- Output: a worker's fd 1 / fd 2 are redirected to temp files for the shot (ffmpeg and C
+  libraries included); when the shot finishes the parent prints `=== SHOT name (k of n;
+  finished j of n) ===`, the shot's stderr, then its stdout. Then the BATCH lines in shot-list
+  order (identical to sequential). A crash inside check_one = that shot's ERROR (`internal
+  error: ...`, traceback in its block and the log), a dead worker process = `worker failed`;
+  the batch goes on (sequential mode still lets an unhandled exception end the run, D8).
+- Threads per worker (`batch.worker_threads`): per = max(1, cpus // N), cpus =
+  `len(os.sched_getaffinity(0))` (cpu_count on macOS). Env set in the worker initializer before
+  anything heavy is imported (`batch.THREAD_ENV`: OMP/MKL/OPENBLAS/NUMEXPR_NUM_THREADS,
+  OPENCV_FOR_THREADS_NUM, OPENIMAGEIO_THREADS = per; a variable the user set is kept). Verified
+  on the analysis env: OMP_NUM_THREADS -> torch.get_num_threads (2.8) and cv2.getNumThreads
+  (4.12, OpenMP framework); OPENIMAGEIO_THREADS -> OIIO `threads` and `exr_threads` (2.5.18);
+  numpy BLAS = MKL (libblas -> libmkl_rt). ffmpeg filter threads = min(mode or engine default,
+  per) unless `--filter-threads` (logged as `--jobs worker, N CPU(s)`); ctx.threads follows,
+  so cv2.setNumThreads(ctx.threads) and the stringout workers do too.
+- Run mode: the parent applies `--mode` before starting workers (children inherit nice/ionice/
+  RLIMIT_AS) and each worker re-applies it in check_one. RLIMIT_AS (background) is per process.
+- Log (D29): the parent's setup() rotates; workers get `log.worker_state()` (level, path,
+  privacy, salt, run id, redaction registry) and `log.setup_worker()` appends to the same file
+  WITHOUT rotating (a worker rotating would move the file under the parent's open fd). Run id
+  is SHARED: one `cmr check` invocation = one run, as in the sequential batch; lines of
+  different shots differ by pid and `file=`; report names keep `<date-time>_<run id>` (one
+  folder per shot, so no clash). Tests: `tests/unit/test_batch.py`, the two `parallel` tests in
+  `tests/test_shot_list_media.py` (identical reports and BATCH lines vs sequential, config error
+  per shot, one log file / one run id / two worker pids, no rotated file).
+
 ## Job `input:` + spec `job.filename_regex` (report schema 1.5; 2026-10-27)
 - Job file `input: {folder (required), pattern (default "*"), pick (only `latest`)}`
   (`JOB_SCHEMA`, additionalProperties false; pattern must not contain `/`). `folder` resolves
