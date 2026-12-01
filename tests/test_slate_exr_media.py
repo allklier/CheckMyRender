@@ -167,6 +167,13 @@ def test_comp_job_template_set_end_to_end(media, tmp_path):
     job["input"]["folder"] = str(full)
     job["inputs"]["offline"]["file"] = str(tmp_path / "ref" / "XYZ_010_020_ref####.jpg")
     job["inputs"]["mattes"][0].update(folder=str(tmp_path / "mattes"), channel="R")
+    for k, src_plate in enumerate(job["inputs"]["sources"]):     # D41 plates: the render's frames
+        pd = tmp_path / "plates" / f"E0{k + 1}"
+        pd.mkdir(parents=True)
+        for n in range(1001, 1013):
+            os.link(src.parent / f"XYZ_010_020_v008.{n:04d}.exr", pd / f"XYZ_010_020_E0{k + 1}_v000.{n:04d}.exr")
+        src_plate["file"] = str(pd / f"XYZ_010_020_E0{k + 1}_v000.####.exr")
+    job["inputs"]["offline"]["matte"] = "none"        # the stand-in offline is a flat grey frame
     (job_dir / "job.yaml").write_text(yaml.safe_dump(job))
     prof = yaml.safe_load((job_dir / "profile_comp_qc.yaml").read_text())
     for k in ("slate.present", "slate.consistency", "slate.content"):
@@ -181,4 +188,5 @@ def test_comp_job_template_set_end_to_end(media, tmp_path):
     assert not problems(fs), [(f["check_id"], f["message"]) for f in problems(fs)]
     ran = {f["check_id"] for f in fs}
     assert {"slate.present", "slate.content", "offline.colour", "inputs.matte_offset",
-            "comp.dark_fringe", "sequence.frames", "filename"} <= ran
+            "comp.dark_fringe", "sequence.frames", "filename", "offline.matte", "offline.content",
+            "source.colour", "inputs.source_offset"} <= ran
