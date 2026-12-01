@@ -34,12 +34,15 @@ error" before the pass). The render's space: check param `final_colour` > spec
    Nobody owns comp elements, CG, seams: they are left out (`unexplained_share` in the summary).
    Log luminance per tile makes the decision exposure- and contrast-invariant, and gamut or
    transfer confusions keep the structure, so ownership does not depend on the error measured.
-3. Alignment fallback: a plate owning < `min_share` (2 %) at identity framing is aligned with
+3. Alignment fallback: a plate owning < `min_share` (0.5 %) at identity framing is aligned with
    akcommon `align_frames` (plate -> render, tone-mapped views, torch single-threaded) and kept
    only when the transform is small (scale within +-10 %, shift <= 10 % of the width); then
    ownership is redone. Evidence `alignment` {aligned, affine_px (median), scale, shift_px} or the
-   reason it was not used. A plate still below `min_share` = "explains only X %" at
-   `not_found_severity` (WARN): not the plate in this render, a wrong offset, a strong reposition.
+   reason it was not used. A plate still below `min_share` (or < 500 samples) = "explains only
+   X %": on a PLAIN shot at `not_found_severity` (WARN: not the plate in this render, a wrong
+   offset, a strong reposition?); on a split_screen/comp shot (offline.check.shot_type: set or
+   inferred from >= 2 plates) at `split_not_found_severity` (INFO: a refocused, regraded or
+   transformed region is expected; its colour is not judged).
 4. Samples per plate: up to 6000 random owned pixels per frame, both sides 3 x 3 box-blurred,
    every channel inside [1e-3, 64] (noise floor, clipped highlights, NaN/inf out).
 5. ONE global fit per plate over all frames: offline fit.fit_affine (3x4, relative residuals,
@@ -64,11 +67,20 @@ error" before the pass). The render's space: check param `final_colour` > spec
    "a grade?"); else PASS with the numbers. Always a PASS summary (frames, unexplained share,
    limits).
 
+8. Base plate (D41 addendum, user rule): on a shot with two or more plates the background plate
+   (`inputs.sources` entry with `role: base`, at most one, else the first; shots.csv `base`
+   sets the role per shot) must explain >= `min_base_share` (0.40) of the frame: its owned
+   tiles over the WHOLE picture of the sampled frames (slate excluded; areas no plate explains
+   count against it, as the user means share of the frame). Below = WARN "background plate
+   explains only N % of the frame (expected >= 40 %): the render may not match its plates";
+   else a PASS finding with the share (evidence `kind: base`, `role` set / first entry).
+   Single-plate shots: no base finding (the plain not-found WARN covers them).
+
 ## Params (all optional) and defaults
 `final_colour`, `frames` (high 8 / fast 3), `analysis_width` 640, `own_max_unexplained` 0.2,
-`own_ratio` 0.5, `min_share` 0.02, `name_ratio` 0.6, `name_max_de` 2.0, `warn_stops` 1.0,
+`own_ratio` 0.5, `min_share` 0.005, `min_base_share` 0.40, `name_ratio` 0.6, `name_max_de` 2.0, `warn_stops` 1.0,
 `warn_balance_pct` 15, `warn_de` 8.0, `info_stops` 0.1, `info_balance_pct` 2.0, `info_de` 1.0,
-`moderate_severity` info, `not_found_severity` warn. `inputs.source_offset`: params of
+`moderate_severity` info, `not_found_severity` warn, `split_not_found_severity` info. `inputs.source_offset`: params of
 inputs.matte_offset (`search` 3, `frames` high 4 / fast 2 for plates, `width` 512, `min_margin`
 0.05, `mismatch_severity`); score = 25th percentile over tiles of the plate's misfit (lower =
 better), margin relative to the runner-up.
@@ -110,6 +122,33 @@ other take is not detectable by these methods.
 inputs.source_offset: offset 0 confirmed for every plate that moves (margins 0.87-1.0; with 4 %
 regrain A 0.40); NOT measurable (INFO) for the repositioned plate (no alignment in the
 measurement), the 60-frames-later plate and the wrong take.
+
+## Generic split screens (2026-12-01; tests/offline/make_element_surrogate.py, validate_source.py --set generic|half)
+Surrogate as in offline/CLAUDE.md "Generic split screens". Shares are of the frame; A = base.
+
+| variant | A (base) | B / C | source.colour |
+|---|---|---|---|
+| actor 5 / 12 / 25 / 50 % | 0.93 / 0.85 / 0.71 / 0.50 | 0.035 / 0.10 / 0.22 / 0.43 | PASS, 0.0 DE |
+| actor 70 % | 0.379 | 0.55 | plates PASS; base WARN (< 0.40) |
+| actor 25 % refined seam | 0.71 | 0.22 | PASS |
+| refocus + regrade 30 / 60 % | 0.66 / 0.416 | 0.20 / 0.41 | A PASS; B INFO moderate (+0.4 stop, 2.45 DE: the regrade, no confusion named) |
+| three plates (2 x 12 %) | 0.70 | 0.10 / 0.10 | PASS |
+| half split clean / B graded | 0.455 | 0.49 | PASS / B INFO moderate |
+| GROSS actor B read as ACEScg 2 / 3 / 5 / 10 / 25 % | 0.97-0.71 | 0.010 / 0.018 / 0.035 / 0.08 / 0.22 | B WARN named sgamut3cine_read_as_ap1 at every size (residual 0.00 vs balance 1.86-1.90 DE); A PASS |
+| GROSS three, C read as ACEScg | 0.70 | 0.10 | C WARN named; A, B PASS |
+| GROSS half, B read as ACEScg | 0.455 | 0.48 | B WARN named |
+| GROSS refocus 60 % + B read as ACEScg | 0.417 | 0.40 | B INFO moderate 6.6 DE, NOT named (confusion under a regrade + blur) |
+| GROSS whole render another shot (2 / 3 plates) | 0.0001 / 0.0 | INFO not found | base WARN |
+| GROSS half, plate B another clip | 0.47 | 0.0 (INFO not found) | base PASS: only offline.content WARNs (0.159) |
+
+Clean false positives: 0 WARN on 13 clean variants except the base rule on the 70 % region
+(0.379): a legitimate split where plate B covers most of the frame should declare B the base
+(`role: base` or the shots.csv base column: B then owns 0.55), or the default could move to
+0.30 (lowest other clean base share 0.416); kept at the user's 0.40. Smallest region that still
+names a confusion: 2 % of the frame (owned 0.97 %, 17 400 samples) after lowering `min_share`
+0.02 -> 0.005 (at 0.02 the 2 % and 3 % regions were "not found"); spurious shares of an absent
+plate measured <= 0.0004. A refocused/regraded region keeps most tiles (log-luma structure
+survives a 6 px blur at 1920) and reports the regrade as moderate, never a false confusion.
 
 ## Runtime (dev machine, `heavy` fast mode, 12 threads)
 HD (1920x1080, 49 frames, 2 plates, all six checks of the run): 10-15 s per case. UHD

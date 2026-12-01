@@ -289,20 +289,30 @@ def test_check_needs_a_shot_and_batch_reports_config_errors(tmp_path, capsys):
     assert "shot 'XYZ_777' is not in the shot list" in capsys.readouterr().err
 
 
-def test_base_column_moves_the_base_plate_first(tmp_path):
+def test_base_column_sets_role_base(tmp_path):
+    """shots.csv `base` sets `role: base` on the named source (order kept, other roles
+    cleared); a shot without a base cell and a job without roles: the first source is base."""
+    from cmr.inputs import JobInputs
     j = json.loads(json.dumps(JOB))
     j["inputs"]["sources"].append({"file": "STORE/{shot}/plates2/{shot}_E02_v000.####.exr"})
     jp = setup(tmp_path, "shot,frames,base\nXYZ_010_020,12,E02\nXYZ_010_030,12,\n", job=j)
     for s in SHOTS:
         write_seq(tmp_path / "store" / s / "plates2", prefix=f"{s}_E02_v000.", numbers=range(1001, 1013))
-    names = lambda sh: [Path(x["file"]).name for x in job_settings(jp, sh)["inputs"]["sources"]]
-    assert names("XYZ_010_020") == ["XYZ_010_020_E02_v000.####.exr", "XYZ_010_020_E01_v000.####.exr"]
-    assert names("XYZ_010_030")[0] == "XYZ_010_030_E01_v000.####.exr"      # blank: job order
+    src = lambda sh: job_settings(jp, sh)["inputs"]["sources"]
+    names = lambda sh: [Path(x["file"]).name for x in src(sh)]
+    base = lambda sh: JobInputs.from_settings(job_settings(jp, sh)["inputs"]).base_index()
+    assert names("XYZ_010_020") == ["XYZ_010_020_E01_v000.####.exr", "XYZ_010_020_E02_v000.####.exr"]
+    assert [x.get("role") for x in src("XYZ_010_020")] == [None, "base"] and base("XYZ_010_020") == 1
+    assert "role" not in src("XYZ_010_030")[0] and base("XYZ_010_030") == 0   # blank: first source
+    j["inputs"]["sources"][0]["role"] = "base"              # the job names E01; the shot says E02
+    jp.write_text(yaml.safe_dump(json.loads(json.dumps(j).replace("STORE", str(tmp_path / "store")))))
+    assert [x.get("role") for x in src("XYZ_010_020")] == [None, "base"]
+    assert base("XYZ_010_030") == 0
     for cell, match in (("2", None), ("3", r"base 3: the job file has 2 source"),
                         ("_v000", r"matches 2 source file names"), ("E09", r"matches 0 source")):
         (jp.parent / "shots.csv").write_text(f"shot,frames,base\nXYZ_010_020,12,{cell}\n")
         if match is None:
-            assert names("XYZ_010_020")[0] == "XYZ_010_020_E02_v000.####.exr"
+            assert base("XYZ_010_020") == 1
         else:
             with pytest.raises(ConfigError, match=match):
                 job_settings(jp, "XYZ_010_020")
