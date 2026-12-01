@@ -237,6 +237,7 @@ def draft(root: Path, shot: str, c: dict) -> tuple[str, str, list[str]]:
         L += ["  # Comp matte candidates (EXR). CHECK: use only the mattes the user names; the",
               "  # channel (A, or R when the matte is in RGB) and the offset (render frame = matte",
               "  # frame + offset; cmr measures it: inputs.matte_offset) must be confirmed.",
+              "  # A shot without a matte: `none` in its shots.csv `mattes` cell.",
               "  # mattes:"]
         for s in c["mattes"]:
             names = [x["name"] for x in (s.header or {}).get("channels", [])]
@@ -248,7 +249,8 @@ def draft(root: Path, shot: str, c: dict) -> tuple[str, str, list[str]]:
         S.append("mattes: none found")
     if c["sources"]:
         L += ["  # Source plate candidates (EXR). CHECK: which plates the comp used, their colour",
-              "  # space and offset (render frame = plate frame + offset).",
+              "  # space and offset (render frame = plate frame + offset). A shot that uses only",
+              "  # some plates: its shots.csv `sources` cell (e.g. E01 or E01;E02).",
               "  # sources:"]
         for s in c["sources"]:
             L.append(f"  #   - {{file: {_q(_ph(s.path, shot))}, offset: 0}}   # {s.span()}; {_hdr(s)}")
@@ -262,8 +264,12 @@ def draft(root: Path, shot: str, c: dict) -> tuple[str, str, list[str]]:
     note = "; ".join(notes) or "no render found"
     buf = io.StringIO()
     w = csv.writer(buf, lineterminator="\n")
-    w.writerow(["shot", "frames", "handles", "type", "notes"])
-    w.writerow([shot, "", "", "", f"cmr job init: {note}; frames/handles/type to confirm"])
+    # mattes/sources per shot: blank = the job file's lists, `none` = no mattes, sources =
+    # `;`-separated plate numbers or file-name texts (cmr.shots)
+    w.writerow(["shot", "frames", "handles", "type", "mattes", "sources", "notes"])
+    w.writerow([shot, "", "", "", "", "", f"cmr job init: {note}; frames/handles/type to confirm"
+                "; mattes (none = no matte) and sources (e.g. E01;E02) only when this shot "
+                "differs from the job file"])
     return "\n".join(L) + "\n", buf.getvalue(), S
 
 

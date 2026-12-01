@@ -60,7 +60,10 @@ profile, slate template) and the `cmr job init` draft.
   offline offset unless set otherwise), `type` (plain | split_screen | comp; blank = inferred),
   exceptions `matte_offset` / `offline_offset` / `base` (which source plate is the base
   plate on this shot, by number or file-name text such as `E02`; the production default is
-  the first `inputs.sources` entry) (a filled cell overrides the job file), `skip`,
+  the first `inputs.sources` entry), `mattes` (`none` = this shot has no matte), `sources`
+  (the plates this shot uses, `;`-separated, by number or file-name text such as `E01;E02`;
+  blank = all plates of the job file; the base must be one of them) (a filled cell overrides
+  the job file), `skip`,
   `notes`, own columns `x_...`. The spec sheet does NOT set `program_duration_frames` then.
 - A shot with an input the convention does not cover (an extra matte, a plate in another
   place): give it its own column (`x_matte2`) used as `{shot.x_matte2}`, or, if it is truly

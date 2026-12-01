@@ -350,13 +350,20 @@ class DarkFringe(AnalysisCheck):
   (base plate: digits = 1-based position in `inputs.sources`, else a substring that must occur
   in exactly ONE source file NAME after substitution; that entry gets `role: base` and the
   others lose theirs, the order is kept; without a base cell the job's `role: base`, else the
-  first source, is the base plate), skip
+  first source, is the base plate; with `sources` the base must be selected), mattes (`none`
+  only: `Shot.no_mattes`), sources (`;`-split, each by `shots._plate` = the same number/text
+  rule as base; empty entries and a plate selected twice = ConfigError), skip
   (yes/y/x/true/1/skip vs blank/no/n/false/0), notes (ignored); user columns `x_*` (ignored,
   usable as tokens). Unknown/duplicate/missing columns, a header-less column, extra cells, a
   duplicate shot = ConfigError. Blank cell = not set.
 - Mapping (`shots.apply` after substitution, then the job dict is validated against JOB_SCHEMA
   again): handles -> `job.handles`, type -> `job.shot_type`, matte_offset -> `offset` of EVERY
-  `inputs.mattes` entry, offline_offset -> `inputs.offline.offset`, base -> source order (no
+  `inputs.mattes` entry, offline_offset -> `inputs.offline.offset`, mattes `none` ->
+  `inputs.mattes` removed (with matte_offset = ConfigError), sources -> `inputs.sources`
+  reduced to the selected entries in the job file's order BEFORE job_inputs validates paths
+  (unselected plates need not exist; the D42 inference counts the selected ones); `role: base`
+  = the base cell's plate (must be selected, else ConfigError), else the job's `role: base`
+  plate when selected, else the first selected one; base -> source order (no
   sources = ConfigError; index out of range / 0 or >1 name matches = ConfigError); else the head handle becomes
   `inputs.offline.offset` when the job file sets none. A SET cell OVERRIDES the job file (the job
   file holds production defaults); an offset column without that input = ConfigError. frames ->

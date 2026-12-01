@@ -769,11 +769,12 @@ inputs:
 ```
 
 ```
-shot,frames,handles,type,matte_offset,offline_offset,base,skip,notes
-XYZ_010_020,151,8/8,comp,,,,,
-XYZ_010_030,96,8/8,split_screen,,,E02,,two plates; E02 is the background here
-XYZ_010_040,120,12/12,plain,0,,,,matte rendered with the slate frame
-XYZ_020_010,,8/8,,,,,x,waiting for the editorial count
+shot,frames,handles,type,matte_offset,offline_offset,base,mattes,sources,skip,notes
+XYZ_010_020,151,8/8,comp,,,,,,,
+XYZ_010_030,96,8/8,split_screen,,,E02,,,,two plates; E02 is the background here
+XYZ_010_040,120,12/12,plain,0,,,,,,matte rendered with the slate frame
+XYZ_010_050,88,8/8,plain,,,,none,E01,,no matte; one plate (E01) only
+XYZ_020_010,,8/8,,,,,,,x,waiting for the editorial count
 ```
 
 | column | meaning |
@@ -784,7 +785,9 @@ XYZ_020_010,,8/8,,,,,x,waiting for the editorial count
 | `type` | `plain`, `split_screen` or `comp` (what the render is relative to the offline); blank = inferred |
 | `matte_offset` | this shot's matte offset (every matte of the shot) |
 | `offline_offset` | this shot's offline offset |
-| `base` | this shot's base (background) plate among `inputs.sources`: its number in the job file's list (`2`), or a text found in exactly one plate's file name (`E02`); blank = the production default (the source with `role: base`, else the first). cmr marks it `role: base` for that shot; `source.colour` warns when the base plate explains less than 40 % of the frame |
+| `base` | this shot's base (background) plate among `inputs.sources`: its number in the job file's list (`2`), or a text found in exactly one plate's file name (`E02`); blank = the production default (the source with `role: base`, else the first). cmr marks it `role: base` for that shot; `source.colour` warns when the base plate explains less than 40 % of the frame. With `sources` set, the base must be one of the selected plates |
+| `mattes` | `none` = this shot has no matte (the matte inputs are dropped for it); blank = the job file's mattes |
+| `sources` | the plates this shot uses, `;`-separated, each by number (`1;2`) or by a text found in exactly one plate's file name (`E01`, `E01;E02`); blank = every plate of the job file. Plates not selected are dropped for the shot and need not exist; an inferred `type` counts the selected plates (two or more = split_screen). When neither `base` nor the job file's `role: base` names a selected plate, the first selected one is the base |
 | `skip` | `x`/`yes`: left out of `--all-shots` |
 | `notes` | free text, ignored |
 | `x_...` | your own columns, ignored; usable in the job file as `{shot.x_...}` |

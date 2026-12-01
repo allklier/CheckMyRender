@@ -63,7 +63,7 @@ def test_init_drafts_job_and_shot_list(tmp_path, capsys):
     assert (job["shots"], job["output"], job["waivers"]) == ("shots.csv", "reports/{shot}",
                                                              "waivers/{shot}.yaml")
     rows = (tmp_path / "job" / "shots.csv").read_text().splitlines()
-    assert rows[0] == "shot,frames,handles,type,notes"
+    assert rows[0] == "shot,frames,handles,type,mattes,sources,notes"
     assert rows[1].startswith(f"{SHOT},,,,") and "13 frames 1000-1012" in rows[1]
     assert "12 picture frames: CONFIRM" in rows[1]
     # the draft loads (paths resolve for the shot); frames stay to be filled in

@@ -316,3 +316,75 @@ def test_base_column_sets_role_base(tmp_path):
         else:
             with pytest.raises(ConfigError, match=match):
                 job_settings(jp, "XYZ_010_020")
+
+
+def _two_plate_job(tmp_path, csv):
+    j = json.loads(json.dumps(JOB))
+    j["inputs"]["sources"].append({"file": "STORE/{shot}/plates2/{shot}_E02_v000.####.exr",
+                                   "role": "base"})
+    jp = setup(tmp_path, csv, job=j)
+    # only XYZ_010_020 has an E02 plate: XYZ_010_030 must select E01 alone
+    write_seq(tmp_path / "store" / "XYZ_010_020" / "plates2", prefix="XYZ_010_020_E02_v000.",
+              numbers=range(1001, 1013))
+    return jp
+
+
+@pytest.mark.smoke
+def test_mattes_and_sources_columns(tmp_path):
+    """shots.csv `mattes` (`none` = no mattes) and `sources` (`;`-separated plates by number or
+    file-name text): one job file covers shots with and without mattes and with one or two
+    plates; unselected plates need not exist; the inferred type counts the selected plates;
+    the base must be a selected plate (the first selected one when the job's base is dropped)."""
+    from types import SimpleNamespace
+    from cmr.checks.offline.check import shot_type
+    from cmr.inputs import JobInputs
+    jp = _two_plate_job(tmp_path, "shot,frames,mattes,sources,base\n"
+                                  "XYZ_010_020,12,,,\n"
+                                  "XYZ_010_030,12,none,E01,\n")
+    js = job_settings(jp, "XYZ_010_020")
+    ji = JobInputs.from_settings(js["inputs"])
+    assert len(js["inputs"]["mattes"]) == 1 and len(ji.sources) == 2 and ji.base_index() == 1
+    assert shot_type(SimpleNamespace(spec={}, inputs=ji))[0] == "split_screen"
+    js = job_settings(jp, "XYZ_010_030")         # no matte, one plate (its E02 does not exist)
+    ji = JobInputs.from_settings(js["inputs"])
+    assert js["inputs"]["mattes"] == [] and [Path(s["file"]).name for s in js["inputs"]["sources"]] \
+        == ["XYZ_010_030_E01_v000.####.exr"]
+    assert js["inputs"]["sources"][0]["role"] == "base" and ji.base_index() == 0
+    assert shot_type(SimpleNamespace(spec={}, inputs=ji)) == ("plain", "inferred: 1 source plate")
+    for cells, match in (("1;2,", None), ("E02;1,2", None), ("E02,1", "base '1' is plate 1 .* not one of the shot's sources 'E02'"),
+                         ("1;E01,", "selects plate\\(s\\) \\[1\\] more than once"),
+                         ("3,", "sources 3: the job file has 2 source"),
+                         ("1;,", "no empty entries"), ("_v000,", "sources '_v000' matches 2")):
+        (jp.parent / "shots.csv").write_text(f"shot,frames,sources,base\nXYZ_010_020,12,{cells}\n")
+        if match is None:
+            src = job_settings(jp, "XYZ_010_020")["inputs"]["sources"]
+            assert len(src) == 2 and [x.get("role") for x in src] == [None, "base"]
+        else:
+            with pytest.raises(ConfigError, match=r"row 2"):
+                job_settings(jp, "XYZ_010_020")
+            with pytest.raises(ConfigError, match=match):
+                job_settings(jp, "XYZ_010_020")
+    for csv, match in (("shot,frames,mattes\nXYZ_010_020,12,no\n", "mattes 'no': `none`"),
+                       ("shot,frames,mattes,matte_offset\nXYZ_010_020,12,none,2\n",
+                        "matte_offset is set but mattes is `none`")):
+        (jp.parent / "shots.csv").write_text(csv)
+        with pytest.raises(ConfigError, match=match):
+            job_settings(jp, "XYZ_010_020")
+    job = json.loads(json.dumps(JOB))
+    del job["inputs"]["sources"]
+    jp2 = setup(tmp_path / "b", "shot,frames,sources\nXYZ_010_020,12,E01\n", job=job)
+    with pytest.raises(ConfigError, match="sources is set but the job file has no inputs.sources"):
+        job_settings(jp2, "XYZ_010_020")
+
+
+def test_shots_list_shows_the_shots_inputs(tmp_path, capsys):
+    jp = _two_plate_job(tmp_path, "shot,frames,mattes,sources\nXYZ_010_020,12,,\n"
+                                  "XYZ_010_030,12,none,E01\n")
+    assert main(["shots", "list", "--job", str(jp)]) == 0
+    out = capsys.readouterr().out
+    blk = out.split("XYZ_010_030  (row 3)")[1]
+    assert "XYZ_010_030  (row 3)  frames 12  mattes none  sources E01" in out
+    assert "matte " not in blk and blk.count("  source ") == 1 and "E01_v000" in blk
+    assert "(base)" in blk
+    first = out.split("XYZ_010_030  (row 3)")[0]
+    assert first.count("  source ") == 2 and first.count("  matte ") == 1
