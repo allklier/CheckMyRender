@@ -348,3 +348,10 @@ with `-o`; ~1 s).
   Run: `PYTHONNOUSERSITE=1 PYTHONPATH=src heavy <tier env>/bin/python tests/comp/validate.py
   CACHE --check comp.dark_fringe [--frames 6] [--json OUT] [--threshold T]`; results in
   src/cmr/checks/comp/CLAUDE.md.
+- Matte stability (D43): `tests/comp/test_matte_stability.py` (smoke gates on small synthetic
+  mattes from `tests/comp/matte_synth.py`; slow end to end + category waiver). Surrogate
+  validation (numbers only, never in pytest): `PYTHONNOUSERSITE=1 PYTHONPATH=src heavy <tier
+  env>/bin/python tests/comp/validate_flicker.py CACHE [--width 1024] [--sweep] [--only a,b]
+  [--json OUT]` (CACHE outside the repo: clean mattes as float16 .npy, ~200 MB per shot; stock
+  keys need CMR_COMP_STOCK / CMR_COMP_PLATE7, `--no-plates` without); results in
+  src/cmr/checks/comp/CLAUDE.md "inputs.matte_stability".

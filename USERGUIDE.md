@@ -1852,6 +1852,36 @@ same). Cost: about 2-4 s per matte on a 4K render (6 frames read at 512 px). Par
 `search` (3), `frames` (6 high / 3 fast), `width` (512), `min_margin` (0.05). The comp
 checks always use the configured offset.
 
+### inputs.matte_stability: does a matte flicker?
+
+Mattes, especially ML-generated ones, can flicker: a frame where the whole matte is a few
+percent more or less opaque, an area that dips or pops for one to three frames, noisy
+semi-transparent pixels (hair, motion blur, soft edges), or a periodic pumping of the opacity.
+`inputs.matte_stability` (analysis tier; off in stock profiles, on in
+`templates/comp_job/profile_comp_qc.yaml`) reads each job matte ALONE (the render is not
+decoded) over the program range, with the matte's `offset`, and compares every frame with the
+frames before and after it, moved with the matte's own motion. A change that goes the same
+way on both sides is flicker; an element entering or leaving, a fade, a cut (from the job
+edit) or a gap in the matte sequence is not. Fast-moving areas are trusted less (the motion
+cannot be followed reliably there).
+
+```
+  WARN    inputs.matte_stability: matte 1 (comp_matte_v01.######.exr): check: whole-matte opacity dip 8.9 % (1-frame run) at x 812, y 300 (1530x1700 px), matte frame 1026, score 8.88 (1 frame(s))
+  WARN    inputs.matte_stability: matte 1 (...): check: local dip of 45.7 % alpha (3-frame run) at x 1830, y 940 (180x170 px), matte frames 1038-1040, score 45.74 (3 frame(s))
+  INFO    inputs.matte_stability: matte 1 (...): 149 frame(s) in 1 segment(s) analysed; largest frame-to-frame opacity flicker 8.88 %, median soft-area jitter 0.4 %; 2 flicker finding(s)
+```
+
+Frames and timecodes are the RENDER's; `matte frames` are the matte file's numbers; the box is
+in the matte's pixels. Scores are percent: opacity change (global), alpha change averaged over
+about a 64 px tile (local, soft), amplitude (pumping). Parameters: `thresholds` (per kind:
+`global`, `local`, `soft`, `pumping`; see `src/cmr/checks/comp/CLAUDE.md` for the defaults and
+how they were set), `budget` (10 per kind and shot), `width` (working width: 2048 high / 1024
+fast; every frame is read in both modes, flicker is a frame-to-frame event), `tile` (64),
+`max_run` (3), `max_period` (24), `use_cuts`, `matte_out` (a red matte EXR sequence of the
+flagged areas, for you to view; never read by the assistant on NDA jobs). Reviewed areas are
+cleared with a category waiver with a region (`cmr waive --category inputs.matte_stability
+--region x,y,w,h --raster WxH ...`; the raster is the matte's).
+
 ---
 
 ## 11. Tuning

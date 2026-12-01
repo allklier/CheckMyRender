@@ -288,3 +288,124 @@ plates): use `hues: [green]` or quality fast. CPU only (OpenCV); GPU not needed 
   0..N-1 from cmr's probe + timeline). Never WARN/FAIL. Test: tests/test_inputs_coverage_media.py
   (matte shorter than the render, matte with a gap, full matte, gap without offset, JPEG
   offline with offset +2).
+
+## inputs.matte_stability (D43; built 2026-12-01) - checks/inputs_stability.py + comp/flicker.py
+Does a job matte flicker over time? Analyses each `inputs.mattes` entry ALONE (the render is
+not decoded; analysis tier: numpy, OpenCV, OpenImageIO; `requires_inputs = ("mattes",)`, so
+SKIPPED without mattes), over the render's PROGRAM range, frames paired by `MatteInput.pair`
+(offset). Id in the `inputs.*` family (it judges an input, like `inputs.matte_offset` /
+`inputs.coverage`; comp.* judge the final). Default severity WARN; off in stock profiles, on in
+`templates/comp_job/profile_comp_qc.yaml`.
+- **Segments**: consecutive render frames with a matte frame, split at the job edit's cuts
+  (`CompCheck.cuts`, called unbound: same logging, never SKIP) and at matte gaps; a segment
+  needs 3 frames; its first and last frame get no verdict.
+- **Run test** (`flicker.analyse_run`): for every frame t and run length w = 1..`max_run` (3),
+  the run t..t+w-1 is compared with its anchors p = t-1 and n = t+w, warped onto each run frame
+  with the matte's own DIS flow p -> n (preset medium, on an 8-bit copy scaled to the matte's
+  99th-percentile level so a fade keeps brightness constancy, box-reduced to 960 px), placed at
+  the run frame's fraction tau. References = warped p, warped n AND unmoved p, n (a held frame
+  of a stuttering plate equals an unmoved anchor: the stock city clip holds every 5 frames and
+  read as 80 local flickers without this). Signed deviation = distance beyond ALL references
+  (below all = dip, above all = pop, else 0: monotone changes are never flicker), reduced by the
+  uncertainty = `consistency` (1.0) x (|warped p - k x warped n| + the flow's round-trip error
+  |p - k x warp(n, F)| moved to the frame), k = the anchors' median opacity ratio (a fade is not
+  uncertain); pixels whose flow source lies outside the frame or within half a tile of the edge
+  are not judged (content entering across the frame edge). A run counts where every run frame
+  deviates the same way (smallest magnitude). Per frame the best run length wins per pixel.
+  Frames are compared on a 1 px Gaussian pre-blurred copy (bilinear warps of sub-pixel shifts
+  blur fine hair texture; on the 384 px smoke matte that alone gave 5-6 % soft hits).
+- **global**: median of a / warped anchor over pixels inside both anchors (> 0.1) with
+  uncertainty < 0.05, against each anchor; same sign on both sides (and every run frame) =
+  global change g (fraction), score = 100 |g| (percent opacity). Needs >= `global_min_tiles` (4)
+  tiles of such pixels (a small element entering read as 2-5 % otherwise; a small element's
+  pulse is `local`). The global part is divided out of the frame before the local test.
+- **local**: signed deviation averaged at tile scale (Gaussian sigma = tile / 3.5; tile 64
+  native px), hysteresis thr / thr/2 per sign, regions >= 0.25 tile; score = 100 x peak (percent
+  alpha). Evidence `run_frames` = the run length that won (1-3), `sign` dip | pop.
+- **soft**: w = 1 only, pixels whose anchors are both semi-transparent (0.05..0.95): distance
+  to the NEAREST of the four references, each scaled to this frame's opacity level (anchor ratios
+  rp, rn from the global step; for faint mattes from pixels > 0.02), so a fade, the frame's own
+  global change and a flickering neighbour do not count; mean over the soft pixels near each
+  point (share >= 0.15) at tile scale, NOT reduced by the flow uncertainty (`soft_unc` false: the
+  uncertainty contains the anchors' own noise and hid planted noise completely); areas with a
+  local finding are excluded. score = 100 x peak.
+- **motion gate** (local and soft maps, per pixel before thresholding): x 1 / (1 + (m / m0)^4),
+  m = largest 64 px block mean of the motion (|anchor flow t-1 -> t+1| / 2: the frame under test
+  is NOT used; flows through it were bent by the flicker itself: a planted dip read as 108 px of
+  motion) within `motion_reach` 8 % of the width, m0 = `motion_frac` 2 % of the width per frame;
+  times a frame factor 1 / (1 + (p95 frame motion / 4 % width)^4) for frames in turmoil (DIS
+  fails on a fast pan or a large element rushing through and reports SMALL flow there).
+- **pumping**: opacity LEVEL series = cumulative log2 of the per-frame ratio to the warped
+  previous anchor (motion-compensated, median); windows of 64 frames (hop 32), linear detrend,
+  periodogram peak at periods 2..`max_period` (24) with >= 3 cycles; amplitude (percent,
+  2^amp - 1) >= threshold and the peak (+- 1 bin) holds >= 40 % of the residual power; windows
+  with the same period (+-25 %) merge. Global findings inside a pumping range are absorbed into
+  it (`absorbed_global_frames`). Not painted in the red matte.
+- **Findings** (per matte): regions -> `core.link_tracks` per kind (step 1, cuts) -> `core.select`
+  per kind and shot (`budget` 10); one WARN per track: message names the kind, size, matte frame
+  numbers; frames = RENDER file frames (timecode = the render's); evidence[0] `{kind:
+  flicker_global|flicker_local|flicker_soft|flicker_pumping, bbox (MATTE native px), raster
+  (matte [W, H]), score, rank (by score / threshold), frames_hit, best_frame, matte_frames [first,
+  last], features {sign, run_frames, peak_alpha, area_tiles, motion_px | opacity_change |
+  period_frames, amplitude_pct, peak_share}, matte, pattern, offset, width, quality, thresholds,
+  budget, cuts, tracks_total, over_budget}`; INFO `over_budget`; one summary per matte (PASS when
+  nothing found, else INFO) with frames analysed, segments, largest global change, median
+  soft-area jitter and the per-frame `series {frames, coverage (a > 0.5 share), mean, soft (0.05 <
+  a < 0.95 share), ratio (to the previous frame), soft_jitter}`. Waivers: category waivers with
+  a region (`waivers.media_kind` treats the check as a picture check; per-finding fingerprints
+  would be of the render, and sequences cannot be fingerprinted yet).
+- **Params**: `thresholds {global 2.0, local 6.0, soft 5.0, pumping 1.5}` (percent; partial dicts
+  merge), `budget` 10, `width` (2048 high / 1024 fast), `tile` 64, `max_run` 3, `max_period` 24,
+  `use_cuts`, `matte_out`. Quality: flicker is a frame-to-frame event, so BOTH modes read every
+  frame (sampling frames would turn a 1-frame dip into an unseen one); fast halves the working
+  width.
+- **Validation** (2026-12-01, `tests/comp/validate_flicker.py CACHE --width 1024 --sweep`;
+  1920x1080 mattes, 48 frames each, cleared material only, numbers only). Clean controls:
+  13 synthetic shots (`tests/comp/matte_synth.py`: static; soft disc + hair-like textured fringe
+  moving 2-6 px/frame with 5-sample motion blur; entering across the frame edge at 12 px/frame;
+  16-frame fade in and out; fast accelerating 25-40 px/frame; a cut; non-rigid breathing
+  fringe) and luminance keys of the 4 cleared plates (farm, city, woman, plate7: 2 px blur,
+  smoothstep between the first frame's 55th and 75th luminance percentile; real motion, large
+  soft areas, real keyer jitter). Width 1024 (= fast; high-width spot checks below):
+
+  | control | global tracks | local tracks | soft tracks | pumping |
+  |---|---|---|---|---|
+  | 13 synthetic (624 frames) | 0 | 0 (best 5.4, fast move) | 0 (best 4.8, fast move) | 0 |
+  | key farm (flowers in wind) | 0 | 1 (9.3) | 20 (best 8.9) | 0 |
+  | key city (stock clip holds every 5th frame + traffic) | 0 | 0 | 9 (10.9) | 0 |
+  | key woman (fast pass-through, mean frame change 12x) | 1 (15.1) | 3 (42.5) | 1 (5.8) | 0 |
+  | key plate7 | 0 | 0 | 11 (10.5) | 0 |
+
+  Planted (2 seeds x 8 bases: move, sway, fast, 4 keys): global dips/spikes 5-20 % found 28/32
+  (the 4 misses: the fast element had left the frame on the planted frame); local 1-3 frame dips
+  (depth 0.3-0.6, radius 4-8 % of the width) 14/16 (misses: on the fast 25-40 px/frame element,
+  motion gate), margins over the best clean local of the same base +3.9 .. +55 (lowest: key
+  woman +3.9 / +9.8 against its own pass-through hits, key city +8.4); global margins >= +8.9
+  except key woman (-3.5 / +3.5 against its 15.1 pass-through track); pumping (P 2-6, 8-14 % peak to peak) 16/16, amplitude = half the
+  peak to peak; soft noise (sigma 0.05-0.2, 1.5 px correlated) on synthetic bases found at
+  sigma >= ~0.15 (score 5.9-6.6), not at 0.1 (3.3-4.6); on keys not separable (their own jitter
+  is 9-11). Sweep (smallest found, 4 bases incl. 2 keys, identical on all): global 2 % (score =
+  depth; 1 % not), local 10 % alpha at tile scale for 1- and 3-frame runs (5 % not), pumping 3 %
+  peak to peak at periods 3, 4, 12 and 5 % at 2, 6, 8 (amplitude threshold 1.5 = 3 % p-p),
+  soft: synthetic sigma 0.08 not found (3.3).
+  Native width (1920, like high on 1080p): global/local identical; soft more sensitive (sigma
+  0.1: 4.8, 0.2: 8.2 vs 3.7 / 6.5) but key soft jitter as well (10-14).
+  Thresholds set from this: global 2 (clean max 0 except the pass-through), local 6 (synthetic
+  clean max 5.4), pumping 1.5 (clean max < 1), soft 5 (synthetic clean max 4.8 at 1024, 5.2 at
+  1920: soft is the weakest kind; real keys exceed it with their natural jitter).
+- **Runtime** (dev machine, 12 threads, cpu-mode fast; 4096x2304 half-float single-channel EXR,
+  one moving element): fast (width 1024) 0.13 s read + 0.14 s analysis = 0.26 s/frame; high
+  (2048) 0.16 + 0.62 = 0.78 s/frame. 1080p at 1024: 0.16 s/frame. CPU only.
+- **Known limits**: flicker on an element moving faster than ~2 % of the width per frame, or in
+  a frame in turmoil, is not judged (motion gate); a local dip within the motion distance of the
+  element's own edge can be explained by an unmoved anchor; content within half a tile of the
+  frame edge is not judged; soft-area flicker below ~15 % noise is not found, and real keys of
+  grainy or fluttering material show soft findings (genuine jitter, not separable from flicker:
+  read the summary's median soft jitter, raise `thresholds.soft` per job); a small element
+  (< 4 tiles) has no global verdict (its pulse reads as local); pumping on part of the matte only
+  is seen as repeated local runs (periods 2-6), not as pumping; pumping is not painted in the
+  red matte. Real ML mattes: UNVERIFIED (thresholds need a real job).
+- Tests: tests/comp/test_matte_stability.py (smoke: clean static/move/enter/fade/cut/sway give
+  nothing; a 1-frame 10 % global dip found on its frame; a 2-frame local dip found as one run with
+  the right box; soft noise and pumping found; nothing across a cut; slow: `cmr check` end to end
+  with offset, matte gap, red matte, report fields; category region waiver).
