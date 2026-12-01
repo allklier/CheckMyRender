@@ -151,3 +151,25 @@ def test_lower_median_and_direction():
     assert math.isnan(fit.lower_median([]))
     assert fit.direction(1, 0) == "red" and fit.direction(0, -1) == "blue"
     assert fit.direction(1, -1) == "magenta" and fit.direction(-1, 0) == "green"
+
+
+@pytest.mark.smoke
+def test_vs_offline_described_from_samples_not_a_degenerate_fit():
+    """Regression (real job 2026-12-01): on a shot whose channels move almost together the free
+    3x4 fit was degenerate and the per-shot description against a graded display offline read
+    +2.4 stops and +80..+310 % channel gains. Described from the paired samples (display light)
+    it reports the planted grade."""
+    rng = np.random.default_rng(5)
+    t = cs.Transform(cs.parse("acescg"), cs.parse("rec709"))
+    lum = rng.uniform(0.02, 0.6, 4000)
+    x = lum[:, None] * (1 + rng.normal(0, 0.01, (4000, 3)))   # near-neutral, highly correlated
+    f = t.final_to_ref(x)
+    disp = np.clip(cs.tone(f) * np.array([0.92, 1.0, 1.04]), 0, 0.94)   # display-light grade
+    s = fit.ShotFit("g", f, cs.untone(disp)).fit(t)
+    ident = np.concatenate([np.eye(3), np.zeros((3, 1))], axis=1)
+    d = fit.describe(t, s.f, s.M, ident, view=True, o=s.o, w=s.weights)
+    assert d["domain"] == "display" and "display light" in fit.plain(d)
+    assert abs(d["exposure_stops"]) < 0.1, d
+    b = d["balance_pct"]
+    assert b["R"] == pytest.approx(100 * (1 / 0.92 - 1), abs=2.5), d       # final redder
+    assert b["B"] == pytest.approx(100 * (1 / 1.04 - 1), abs=2.5), d

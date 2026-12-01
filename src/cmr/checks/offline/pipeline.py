@@ -689,9 +689,12 @@ def run(ctx, frames, st: Settings) -> dict:
             r.align["describe"] = F.describe(transform, r.fit.f, r.fit.M, ref)
     ident = np.concatenate([np.eye(3), np.zeros((3, 1))], axis=1)
     for r in good:    # informational per shot (D36 addendum): final vs offline as declared
-        r.align["vs_offline"] = F.describe(transform, r.fit.f, r.fit.M, ident)
+        r.align["vs_offline"] = F.describe(transform, r.fit.f, r.fit.M, ident, view=True,
+                                           o=r.fit.o, w=r.fit.weights)
     if good:          # whole job against the declared spaces (identity relationship expected)
         pool_f = np.concatenate([r.fit.f[:: max(1, len(r.fit.f) // 4000)] for r in good])
+        pool_o = np.concatenate([r.fit.o[:: max(1, len(r.fit.f) // 4000)] for r in good])
+        pool_w = np.concatenate([r.fit.weights[:: max(1, len(r.fit.f) // 4000)] for r in good])
         Mc = F.consensus(r.fit.M for r in good)
         ident = np.concatenate([np.eye(3), np.zeros((3, 1))], axis=1)
         ex = F.explain(transform, work, pool_f, Mc, ident)
@@ -701,5 +704,6 @@ def run(ctx, frames, st: Settings) -> dict:
         named = None if st.offline_space.display else \
             F.name_confusion(ex, st.name_ratio, st.name_max_de)
         out["job"] = {"consensus": np.round(Mc, 4).tolist(), "explain": ex, "named": named,
-                      "describe": F.describe(transform, pool_f, Mc, ident)}
+                      "describe": F.describe(transform, pool_f, Mc, ident, view=True, o=pool_o,
+                                          w=pool_w)}
     return out

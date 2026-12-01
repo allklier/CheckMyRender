@@ -134,20 +134,39 @@ def direction(da: float, db: float) -> str:
     return DIRECTIONS[int(((ang + 22.5) % 360.0) // 45.0)]
 
 
-def describe(transform: cs.Transform, f, M_shot, M_ref) -> dict:
+def describe(transform: cs.Transform, f, M_shot, M_ref, view: bool = False, o=None,
+             w=None) -> dict:
     """How the shot's relationship differs from the reference relationship, measured on the
     shot's samples `f`: exposure (stops, luminance), per-channel gain on near-neutral samples
     (%), and on the most saturated quarter: mean hue shift (degrees), chroma change (%), and
     the direction of the mean CIELAB shift. Sign: how the FINAL differs, i.e. the shot's
     final seen through the reference relationship (a) against the offline (b, the shot's own
     fit): +0.5 stops = the final is half a stop brighter than its neighbours imply."""
-    a, b = predict(M_ref, f), predict(M_shot, f)
+    if o is not None:
+        # Final vs the OFFLINE itself: compare the paired samples directly (inliers of the shot
+        # fit when `w` is given), not through M_shot. On a real shot whose channels move almost
+        # together the free 3x4 fit was degenerate (offline red predicted mostly from final
+        # green) and its description read +2.4 stops and +80..+310 % gains (2026-12-01).
+        keep = np.ones(len(f), bool) if w is None else np.asarray(w) > 0.5
+        if keep.sum() < 20:
+            keep = np.ones(len(f), bool)
+        f, M_shot = np.asarray(f)[keep], None
+        a, b = predict(M_ref, f), np.asarray(o)[keep]
+    else:
+        a, b = predict(M_ref, f), predict(M_shot, f)
+    la, lb = transform.view_lab(a), transform.view_lab(b)
+    view = view and transform.offline.display
+    if view:
+        # Against a display offline, measure exposure and balance in display light: the
+        # reference domain there is the inverse of the stand-in tone map, which stretches the
+        # highlights (0.95 display -> 19 linear). Final vs final (neighbours) stays scene light.
+        a, b = transform.ref_to_view(a), transform.ref_to_view(b)
     Y = np.array([0.2126, 0.7152, 0.0722])          # weights only for a robust median ratio
     ya, yb = np.maximum(a @ Y, EPS), np.maximum(b @ Y, EPS)
     stops = float(np.median(np.log2(ya / yb)))
-    la, lb = transform.view_lab(a), transform.view_lab(b)
     chroma = np.hypot(lb[:, 1], lb[:, 2])
-    out = {"exposure_stops": round(stops, 3)}
+    out = {"exposure_stops": round(stops, 3),
+           "domain": "display" if view else "scene"}
     neutral = chroma <= max(8.0, float(np.percentile(chroma, 25)))
     if neutral.sum() >= 20:
         g = np.median(np.maximum(a[neutral], EPS) / np.maximum(b[neutral], EPS), axis=0)
@@ -170,7 +189,8 @@ def describe(transform: cs.Transform, f, M_shot, M_ref) -> dict:
 def plain(desc: dict) -> str:
     """One line from describe(): 'exposure +0.42 stops; balance R +9.1 %, G -0.4 %, B -3.0 %;
     saturated colours: hue +6.2 deg, chroma +12 %, shift toward magenta'."""
-    parts = [f"exposure {desc['exposure_stops']:+.2f} stops"]
+    unit = "stops in display light" if desc.get("domain") == "display" else "stops"
+    parts = [f"exposure {desc['exposure_stops']:+.2f} {unit}"]
     if "balance_pct" in desc:
         b = desc["balance_pct"]
         parts.append("balance " + ", ".join(f"{c} {b[c]:+.1f} %" for c in "RGB"))
