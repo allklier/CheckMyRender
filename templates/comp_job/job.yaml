@@ -1,9 +1,16 @@
 # =====================================================================================
-# JOB FILE TEMPLATE - comp QC of an EXR sequence (slate, offline, mattes)
+# JOB FILE TEMPLATE - comp QC of EXR sequences (slate, offline, mattes), one per PRODUCTION
 # =====================================================================================
-# Copy this folder per shot (or per job), EDIT the marked lines, then in this folder:
-#   cmr check                 (checks the latest version folder, see `input:`)
-#   cmr check /path/SHOT_v008/SHOT_v008.####.exr     (one render; wins over `input:`)
+# Copy this folder once per production, EDIT the marked lines; per shot add a row to
+# shots.csv (shot name, picture frames, handles, type, exceptions). `{shot}` below is the
+# shot name, `{shot.COLUMN}` another cell of its row. Then in this folder:
+#   cmr shots list            (every shot: resolved paths, what `input:` picks, problems)
+#   cmr check --shot XYZ_010_020                   (one shot: its latest version folder)
+#   cmr check --all-shots     (every row not marked `skip`; one report each + a BATCH summary)
+#   cmr check --shot XYZ_010_020 /path/XYZ_010_020_v008/XYZ_010_020_v008.####.exr
+#                             (one render; wins over `input:`)
+# A first draft of this file can come from `cmr job init /path/to/one/SHOT_FOLDER`.
+# YAML: quote a value that holds {shot} inside a {...} entry or that starts with {.
 # Needs: tesseract (slate checks), the analysis tier for offline/comp/matte checks
 # (install.sh --with-analysis); without it those checks are SKIPPED with a note.
 # Files: spec_comp_exr.yaml (technical facts), profile_comp_qc.yaml (which checks),
@@ -12,22 +19,27 @@
 job_version: 1
 spec: spec_comp_exr.yaml
 profile: profile_comp_qc.yaml
-waivers: waivers.yaml
-output: reports
+shots: shots.csv                      # one row per shot (columns: see shots.csv)
+waivers: waivers/{shot}.yaml          # one waiver file per shot: a waiver belongs to a picture
+output: reports/{shot}                # one report folder per shot
 
 job:
-  id: xyz_010_020                     # EDIT: short id for reports and waivers
+  id: fictional_film                  # EDIT: short id of the production (reports, waivers)
   project: 9876_FictionalFilm         # EDIT: slate PROJECT must say this
-  handles: "8/8"                      # EDIT: slate HANDLES (head/tail)
-  # What the render is relative to the offline (offline.content limits): plain | split_screen |
-  # comp. Leave it out to infer it: two or more `inputs.sources` = split_screen, else plain.
-  # shot_type: split_screen
+  # Per shot in shots.csv (a cell there overrides a value set here):
+  #   handles -> slate HANDLES (head/tail, e.g. 8/8); its head number is also the offline
+  #              offset when inputs.offline sets none and the row has no offline_offset
+  #   type    -> what the render is relative to the offline (offline.content limits):
+  #              plain | split_screen | comp; blank = inferred (two or more sources =
+  #              split_screen, else plain)
+  #   frames  -> the expected picture frame count (spec timing.program_duration_frames):
+  #              REQUIRED per shot, it catches aborted renders
 
-# Which render to check: the latest version folder (SHOT_v007, SHOT_v008, ... each holding one
-# EXR sequence; version from the spec's job.folder_regex). EDIT folder and pattern.
+# Which render to check: the latest version folder ({shot}_v007, {shot}_v008, ... each holding
+# one EXR sequence; version from the spec's job.folder_regex). EDIT folder and pattern.
 input:
-  folder: /path/to/job/FULL           # EDIT
-  pattern: "XYZ_010_020_v*"           # EDIT: glob of the version folder names
+  folder: /path/to/shots/{shot}/render/FULL     # EDIT
+  pattern: "{shot}_v*"                # EDIT: glob of the version folder names
   kind: sequence
   pick: latest
 
@@ -40,11 +52,12 @@ inputs:
   offline:
     # The editorial reference: a movie or an image sequence. A sequence may have no separator
     # before the number (XYZ_010_020_ref1001.jpg): give it as a pattern, one frame or a folder.
-    file: /path/to/ref/XYZ_010_020_ref####.jpg     # EDIT
+    file: /path/to/shots/{shot}/ref/{shot}_ref####.jpg     # EDIT
     colour: lin_sgamut3cine           # EDIT: what its code values mean (rec709 = display)
-    # render frame = offline frame + offset: here the reference starts at 1001 = render 1009
-    # (8-frame head handle). Leave it out to have cmr report the measured offset (INFO).
-    offset: 8
+    # render frame = offline frame + offset: e.g. the reference starts at 1001 = render 1009
+    # (8-frame head handle). Not set here: the row's offline_offset, else its head handle,
+    # else cmr reports the measured offset (INFO).
+    # offset: 8
     # The offline's letterbox/pillarbox: the picture aspect inside the bars, or `none`.
     # offline.matte WARNs when the bars it finds differ; bars are never compared either way.
     matte: {aspect: 2.39}             # EDIT
@@ -55,11 +68,12 @@ inputs:
   mattes:
     # Comp mattes (EXR); render frame = matte frame + offset. Here the slate was inserted after
     # the comp, so render 1001 = matte 1000. inputs.matte_offset measures it and warns.
-    - {folder: /path/to/precomp/mattes, pattern: "comp_matte_v01.######.exr", channel: A, offset: 1}   # EDIT
+    # A shot whose matte is numbered differently: its row's matte_offset (all mattes).
+    - {folder: "/path/to/shots/{shot}/precomp/mattes", pattern: "comp_matte_v01.######.exr", channel: A, offset: 1}   # EDIT
   # The source plates the render was comped from (EXR sequences: name.####.exr, one frame or a
   # folder). colour: what the plate's values are (default: the spec's video.working_space);
   # render frame = plate frame + offset (inputs.source_offset measures it and warns).
   # source.colour fits one colour relationship per plate on the part of the frame it explains.
   sources:
-    - {file: /path/to/plates/XYZ_010_020_E01_v000.####.exr, colour: lin_sgamut3cine, offset: 0}   # EDIT
-    - {file: /path/to/plates/XYZ_010_020_E02_v000.####.exr, colour: lin_sgamut3cine, offset: 0}   # EDIT
+    - {file: "/path/to/shots/{shot}/plates/{shot}_E01_v000.####.exr", colour: lin_sgamut3cine, offset: 0}   # EDIT
+    - {file: "/path/to/shots/{shot}/plates/{shot}_E02_v000.####.exr", colour: lin_sgamut3cine, offset: 0}   # EDIT

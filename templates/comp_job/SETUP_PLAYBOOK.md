@@ -19,8 +19,16 @@ It is the procedure; the reasons behind each rule are the numbered decisions in 
 3. Explain every non-obvious remote command before running it.
 
 ## 1. Collect the facts (ask, then verify from numbers)
-Ask the user, then verify each answer with a read-only probe (`cmr probe <path>` reads headers
-only). Answers from memory can be wrong; numbers decide.
+Start with a read-only scan of ONE shot folder: `cmr job init <shot folder> --job-dir <job
+folder in the cmr work area>` lists version folders (newest, frame range, header summary),
+offline, matte and source plate candidates and colour header attributes, and drafts `job.yaml`
+(with `{shot}` placeholders) and `shots.csv` there. It reads names and EXR headers only (no
+pixels: fine on NDA jobs) and never writes inside a protected root. Everything it marks
+`CHECK:` is a question for the user, never a decision: which offline, which mattes (only the
+ones the user names), channels, offsets, colour spaces, whether the first frame is a slate.
+It never fills in the expected frame count. Then ask the user, and verify each answer with a
+read-only probe (`cmr probe <path>` reads headers only). Answers from memory can be wrong;
+numbers decide.
 
 | Fact | Ask | Verify with |
 |---|---|---|
@@ -39,10 +47,27 @@ only). Answers from memory can be wrong; numbers decide.
 | Slate expectations | what PROJECT must say (the production company's name, not the facility's internal one), FILE NAME form, DATE format | slate OCR |
 
 ## 2. Build the job folder (in the cmr work area, never on protected storage)
-Start from `templates/comp_job/` (spec, job.yaml, profile, slate template).
-- **Shared per job:** profile, slate template, colour spaces, the job's path conventions.
-- **Per shot:** shot name, picture frame count (REQUIRED: catches aborted renders), handles,
-  shot type, input offsets that differ from the job's, extra or missing inputs.
+ONE job folder per production. Start from `templates/comp_job/` (spec, job.yaml, shots.csv,
+profile, slate template) and the `cmr job init` draft.
+- **Job file, written once per production (with the user):** profile, slate template, colour
+  spaces, and the path conventions with `{shot}` where the shot name goes (`input.folder`,
+  `input.pattern`, `inputs.offline.file`, matte folders, source plates; `output:
+  reports/{shot}`, `waivers: waivers/{shot}.yaml`: one waiver file per shot, because a waiver
+  belongs to one shot's picture). The production's DEFAULT handles and offsets go here.
+- **Shot list `shots.csv`, one row per shot, edited by the user in a spreadsheet:** `shot`,
+  `frames` (picture frames without the slate: REQUIRED, from the production, never measured
+  from the render; it catches aborted renders), `handles` (e.g. `8/8`; its head number is the
+  offline offset unless set otherwise), `type` (plain | split_screen | comp; blank = inferred),
+  exceptions `matte_offset` / `offline_offset` / `base` (which source plate is the base
+  plate on this shot, by number or file-name text such as `E02`; the production default is
+  the first `inputs.sources` entry) (a filled cell overrides the job file), `skip`,
+  `notes`, own columns `x_...`. The spec sheet does NOT set `program_duration_frames` then.
+- A shot with an input the convention does not cover (an extra matte, a plate in another
+  place): give it its own column (`x_matte2`) used as `{shot.x_matte2}`, or, if it is truly
+  one-off, a separate job file for that shot.
+- `cmr shots list` in the job folder: every shot's resolved paths, frame counts of the inputs
+  found, the version `input:` would pick, and any problem (missing frames cell, missing
+  folder) before the first run.
 - Slate template: `layout: aligned` or `label_colon`; set `ignore_regions` (frame fractions) over
   picture thumbnails, graphics and footers. Check every label is read with the OCR dump before
   the first run.
@@ -50,7 +75,9 @@ Start from `templates/comp_job/` (spec, job.yaml, profile, slate template).
   the expected value (e.g. offline +handles, matte +1 when the slate was inserted later).
 
 ## 3. First run and calibration
-1. `cmr check --quality fast` in the shot folder (inside the sandbox via the launcher).
+1. `cmr check --shot <SHOT> --quality fast` in the job folder (inside the sandbox via the
+   launcher); later `cmr check --all-shots` (one report per shot in `reports/<shot>/`, a BATCH
+   summary, exit code = the worst shot; `skip` rows are left out).
 2. Read the report as numbers. Classify each finding: real error, setup error (wrong
    expectation, offset, colour space, template region), or detector sensitivity.
 3. Setup errors: fix the job files; detector questions: ask the user to look at the red matte
@@ -62,7 +89,8 @@ Start from `templates/comp_job/` (spec, job.yaml, profile, slate template).
 6. Then `--quality high` for the full pass.
 
 ## 4. Record what was learned
-- Job folder `README.md`: the facts of section 1 that were confirmed, numbering quirks, the
+- Job folder `README.md`: the facts of section 1 that were confirmed, numbering quirks (and
+  which shot list column carries them), the
   slate template's regions, decisions (waivers and why), open questions. Real paths and names
   are fine there (it is local to the workstation), never in the cmr repo.
 - Generic lessons (a new failure class, a detector that needs a new option): report them for

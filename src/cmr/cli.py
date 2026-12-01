@@ -10,8 +10,12 @@
             the report folder (`output`, which also turns the JSON report on); options win.
             No FILE: the job file's `input:` picks the file (highest `version` group of the
             spec's job.filename_regex); FILE arguments win over it.
+            Shot list (job.yaml `shots:`, cmr.shots): --shot NAME | --shots A,B | --all-shots
+            (one report per shot, BATCH summary, exit = worst).
+  cmr shots list [SHOT...] [--job J | --job-dir D | --no-job]
+  cmr job init SHOT_ROOT [--job-dir DIR] [--shot NAME] [--depth N]
   cmr waive REPORT.json [--finding N ... | --all-check CHECK_ID] --reason TEXT [--expires D]
-            [-o WAIVERS.yaml] [--job J | --job-dir D | --no-job] [--any-job]
+            [-o WAIVERS.yaml] [--job J | --job-dir D | --no-job] [--shot NAME] [--any-job]
             (no --finding/--all-check: list waivable findings)
   cmr waive --category CHECK_ID [--class KIND] [--edge E | --channel C] [--frames A-B]
             --max-severity info|warn|fail --reason TEXT [--expires D] [-o WAIVERS.yaml]
@@ -42,9 +46,10 @@ from pathlib import Path
 
 import yaml
 
-from . import __version__, analysis, engine, log, protect, runmode, waivers
+from . import __version__, analysis, engine, log, protect, runmode, shots, waivers
 from .config import (JOB_FILE, ConfigError, MissingSpecKey, build_spec, find_job, is_disabled,
-                     job_settings, list_profiles, load_profile_raw, pick_input, resolve_profile)
+                     job_settings, job_shots, list_profiles, load_profile_raw, pick_input,
+                     resolve_profile)
 from .inputs import JobInputs
 from .media import ProbeError, open_media
 from .model import EXIT_ERROR, EXIT_PASS, Severity
@@ -58,9 +63,9 @@ LOG = log.get("cli")
 SAFE_OPTS = {"--mode", "--fail-on", "--log-level", "--report", "--filter-threads", "--quality",
              "--max-findings", "--finding", "--max-severity", "--edge", "--channel", "--class",
              "--region", "--raster",
-             "-n", "--last"}
+             "-n", "--last", "--depth"}
 SAFE_WORDS = {"check", "waive", "probe", "profiles", "list", "show", "doctor", "logs", "path",
-              "tail", "collect"}
+              "tail", "collect", "shots", "job", "init"}
 
 
 def _profile_name(name: str) -> str:
@@ -152,12 +157,20 @@ def _job(a) -> dict | None:
     """job_settings() of the run's job file (D31: --job, --job-dir, else ./job.yaml unless
     --no-job), or None. ConfigError for an explicit job file that is missing or invalid."""
     path = find_job(a.job, a.job_dir, a.no_job)
-    return job_settings(path) if path else None
+    shot = getattr(a, "shot", None)
+    if shot and not path:
+        raise ConfigError(f"--shot {shot}: no job file (./{JOB_FILE}, --job or --job-dir) with a "
+                          "shot list")
+    return job_settings(path, shot) if path else None
+
+
+_LAST_ERROR = [None]   # the last config/usage error text (batch summary lines, check_batch)
 
 
 def _config_error(e: ConfigError, spec=None, job=None) -> int:
     """Print + log a config error (missing ${spec.*} keys with the field to fill in, D31)."""
     msg = e.explain(spec, job) if isinstance(e, MissingSpecKey) else str(e)
+    _LAST_ERROR[0] = f"config error: {msg}"
     LOG.error("config error: %s", log.redact_quoted(msg))
     print(f"config error: {msg}", file=sys.stderr)
     return EXIT_ERROR
@@ -210,6 +223,15 @@ def pick_job_input(a, js: dict | None, spec: dict) -> dict | None:
 
 
 def cmd_check(a) -> int:
+    if getattr(a, "all_shots", False) or getattr(a, "shots", None):
+        return check_batch(a)
+    return check_one(a)
+
+
+def check_one(a) -> int:
+    """One `cmr check` run (one job file, one shot of a shot list, or none). Sets
+    `a.result` = {worst, exit, report (path or None)} when a report was built."""
+    a.result = None
     try:
         js = _job(a)
     except ConfigError as e:
@@ -218,6 +240,7 @@ def cmd_check(a) -> int:
     if problem:
         LOG.error("usage: %s", log.redact_quoted(problem))
         print(f"error: {problem}", file=sys.stderr)
+        _LAST_ERROR[0] = f"error: {problem}"
         return EXIT_ERROR
     job_path = js["path"] if js else None
     try:   # D40: never write into a protected root
@@ -225,8 +248,12 @@ def cmd_check(a) -> int:
             protect.guard_output(a.output or ".", "the report folder", _roots(a))
     except protect.ProtectError as e:
         return _config_error(e)
+    shot = js["shot"] if js else None
     if js and not (a.job or a.job_dir):
         print(f"job file: {job_path}" + (f" (job {js['id']})" if js["id"] else ""), file=sys.stderr)
+    if shot:
+        print(f"shot: {shot['name']} ({shot['csv']} row {shot['row']})"
+              + ("; marked skip in the shot list" if shot["skip"] else ""), file=sys.stderr)
     filters = None
     try:
         filters = engine.available_filters(a.ffmpeg)
@@ -238,13 +265,15 @@ def cmd_check(a) -> int:
              [log.redact("path", f) for f in a.files], _profile_name(a.profile),
              log.redact("path", a.spec), job_path and log.redact("path", job_path),
              js and js["id"] and log.redact("name", js["id"]),
-             "--job" if a.job else "--job-dir" if a.job_dir else "found in cwd" if js else "none",
+             ("--job" if a.job else "--job-dir" if a.job_dir else "found in cwd" if js else "none")
+             + (f", shot {log.redact('name', shot['name'])}" if shot else ""),
              a.deliverables and log.redact("path", a.deliverables),
              a.row and log.redact("row", a.row), a.waivers and log.redact("path", a.waivers),
              a.mode, a.fail_on, a.max_findings, a.quality or "profile")
     try:
         with log.phase(LOG, "config load"):
-            spec, inputs = build_spec(a.spec, job_path, a.deliverables, a.row)
+            spec, inputs = build_spec(a.spec, job_path, a.deliverables, a.row,
+                                      shot["name"] if shot else None)
             spec_sha = inputs["spec"]["sha256"]
             profile, shas = resolve_profile(a.profile, spec)
             check_profile(profile, substituted=True)
@@ -315,8 +344,10 @@ def cmd_check(a) -> int:
                               engine.ffmpeg_version(a.ffmpeg), a.fail_on, wsum, cap, limits,
                               job=inputs.get("job"), mode=a.mode,
                               quality=a.quality or "profile", job_id=job_id, input_sel=sel,
-                              job_inputs=jinputs)
+                              job_inputs=jinputs, shot=shot["name"] if shot else None)
     sys.stdout.write(render(report, a.verbose))
+    a.result = {"worst": report["summary"]["worst"], "exit": report["summary"]["exit_code"],
+                "report": None}
     if a.report == "json":
         out = Path(a.output or ".")
         try:
@@ -328,10 +359,165 @@ def cmd_check(a) -> int:
             return EXIT_ERROR
         LOG.info("report written: %s (+ %s)", log.redact("path", path), REPORT_LATEST)
         print(f"report: {path} (also {out / REPORT_LATEST})")
+        a.result["report"] = str(path)
     s = report["summary"]
     LOG.info("summary: worst %s exit %d counts %s suppressed %d; %s", s["worst"], s["exit_code"],
              {k: v for k, v in s["counts"].items() if v}, s["suppressed"], log.memory())
     return report["summary"]["exit_code"]
+
+
+def check_batch(a) -> int:
+    """`cmr check --all-shots` (every shot list row not marked skip) or `--shots A,B` (those, in
+    that order): one check_one run per shot, each with its own report, then one BATCH line per
+    shot and the worst exit code. A shot's config error is reported and the batch goes on.
+    Reports: the shot's own folder (job `output` with {shot}); a folder shared by every shot
+    (an `output` without {shot}, `-o DIR`, or the default) gets a subfolder per shot."""
+    if a.files:
+        print("error: FILE arguments do not go with --all-shots/--shots (each shot's job "
+              "`input:` picks its render)", file=sys.stderr)
+        return EXIT_ERROR
+    try:
+        path = find_job(a.job, a.job_dir, a.no_job)
+        got = job_shots(path) if path else None
+        if not got:
+            raise ConfigError(("--all-shots/--shots need a job file with a shot list (`shots:`)")
+                              + (f"; {path} has none" if path else f": no ./{JOB_FILE} (or use "
+                                 "--job / --job-dir)"))
+        csvp, rows, data = got
+        if a.shots:
+            names = [n.strip() for n in a.shots.split(",") if n.strip()]
+            for n in names:
+                shots.find(rows, n, csvp)
+            skipped = []
+        else:
+            names = [r.name for r in rows if not r.skip]
+            skipped = [r.name for r in rows if r.skip]
+    except ConfigError as e:
+        return _config_error(e)
+    raw_out = data.get("output")
+    shared = (Path(a.output) if a.output else
+              (Path(path).resolve().parent / Path(raw_out).expanduser()).resolve()
+              if raw_out and "{shot" not in raw_out else
+              Path(".") if a.report == "json" and not raw_out else None)
+    LOG.info("batch: %d shot(s), %d skipped; reports %s", len(names), len(skipped),
+             "per shot (job output)" if shared is None else "subfolder per shot")
+    done = []
+    for k, name in enumerate(names, 1):
+        print(f"=== SHOT {name} ({k} of {len(names)}) ===", flush=True)
+        b = argparse.Namespace(**vars(a))
+        b.shot, b.shots, b.all_shots, b.files = name, None, False, []
+        if shared is not None:
+            b.output = str(shared / name)
+        _LAST_ERROR[0] = None
+        rc = check_one(b)
+        r = b.result
+        done.append((name, rc, r["worst"] if r else "ERROR",
+                     (f"report: {r['report']}" if r["report"] else "") if r else
+                     (_LAST_ERROR[0] or "error (see above)").splitlines()[0]))
+    print(f"BATCH {path}: {len(names)} shot(s)" + (f", skipped (shot list `skip`): "
+                                                    f"{', '.join(skipped)}" if skipped else ""))
+    for name, rc, worst, note in done:
+        print(f"  SHOT {name}  {worst} (exit {rc})" + (f"  {note}" if note else ""))
+    rc = max((x[1] for x in done), default=EXIT_PASS)
+    worst = max((Severity[x[2]] for x in done), default=Severity.PASS)
+    print(f"BATCH RESULT {worst.name} (exit {rc})")
+    LOG.info("batch: exit %d, %s", rc, {n: c for n, c, _, _ in done})
+    return rc
+
+
+def _seq_note(p: str) -> str:
+    """`N frames A-B` for an image sequence argument, `file` / `folder` / `MISSING` otherwise."""
+    from .inputs import is_image_sequence
+    from .sequence import IMAGE_EXTS, SequenceError, open_sequence
+    if is_image_sequence(p):
+        try:
+            q = open_sequence(p, read_headers=False, exts=IMAGE_EXTS)
+        except SequenceError:
+            return "MISSING (no frames)"
+        return f"{len(q.frames)} frames {q.first}-{q.last}"
+    return "file" if Path(p).is_file() else "folder" if Path(p).is_dir() else "MISSING"
+
+
+def cmd_shots(a) -> int:
+    """`cmr shots list [SHOT...]`: every shot of the job file's shot list with its cells, the
+    resolved input paths (exists / frame counts) and the version `input:` would pick; a shot
+    whose setup would fail a `cmr check` shows the config error. Read only. Exit 3 when any
+    listed shot has a problem."""
+    from .config import load_job_full
+    try:
+        path = find_job(a.job, a.job_dir, a.no_job)
+        got = job_shots(path) if path else None
+        if not got:
+            raise ConfigError("no shot list: " + (f"{path} has no `shots:`" if path else
+                                                  f"no ./{JOB_FILE} (or use --job / --job-dir)"))
+        csvp, rows, _ = got
+        rows = [shots.find(rows, n, csvp) for n in a.names] if a.names else rows
+    except ConfigError as e:
+        return _config_error(e)
+    base = Path(path).resolve().parent
+    res = lambda v: str((base / Path(v).expanduser()).resolve())
+    print(f"SHOTS {csvp}: {len(rows)} shot(s); job file {path}")
+    bad = 0
+    for r in rows:
+        cells = [f"frames {r.frames if r.frames is not None else 'MISSING'}"]
+        cells += [f"{k} {v}" for k, v in (("handles", r.handles), ("type", r.type),
+                                          ("matte_offset", r.matte_offset),
+                                          ("offline_offset", r.offline_offset)) if v is not None]
+        print(f"{r.name}  (row {r.row})  " + "  ".join(cells) + ("  SKIP" if r.skip else ""))
+        problems = [] if r.frames is not None else ["frames is empty (required)"]
+        try:
+            data, _, _ = load_job_full(path, r.name)
+        except ConfigError as e:
+            print(f"  problem: {e}")
+            bad += 1
+            continue
+        inp, ins = data.get("input"), data.get("inputs") or {}
+        if inp:
+            f = res(inp["folder"])
+            print(f"  input    {f}  pattern {inp.get('pattern', '*')!r}  "
+                  f"{'folder' if Path(f).is_dir() else 'MISSING'}")
+        off = ins.get("offline")
+        for label, v in (("edit", ins.get("edit")), ("offline", off and off["file"]),
+                         ("off.edit", off and off.get("edit"))):
+            if v:
+                print(f"  {label:8} {res(v)}  {_seq_note(res(v))}"
+                      + (f"  offset {off.get('offset')}" if label == "offline" else ""))
+        for m in ins.get("mattes") or []:
+            q = str(Path(res(m["folder"])) / m["pattern"])
+            print(f"  matte    {q}  {_seq_note(q)}  channel {m.get('channel', 'A')}  "
+                  f"offset {m.get('offset')}")
+        for x in ins.get("sources") or []:
+            print(f"  source   {res(x['file'])}  {_seq_note(res(x['file']))}  offset {x.get('offset')}")
+        for label in ("output", "waivers"):
+            if data.get(label):
+                q = res(data[label])
+                print(f"  {label:8} {q}  {'exists' if Path(q).exists() else 'not yet'}")
+        try:     # what `cmr check --shot` would load and pick
+            js = job_settings(path, r.name)
+            if js["spec"]:
+                spec, _ = build_spec(js["spec"], path, shot=r.name)
+                if js["input"]:
+                    sel = pick_input(js["input"], spec.get("job") or {})
+                    print(f"  picks    {sel['picked']} (version {sel['version']} of "
+                          f"{sel['conforming']})" + (f"; {len(sel['notices'])} notice(s)"
+                                                     if sel["notices"] else ""))
+        except ConfigError as e:
+            if "frames` is empty" not in str(e):
+                problems.append(str(e))
+        for x in problems:
+            print(f"  problem: {x}")
+        bad += bool(problems)
+    print(f"{len(rows) - bad} of {len(rows)} shot(s) ready" + (f"; {bad} with problems" if bad else ""))
+    return EXIT_ERROR if bad else EXIT_PASS
+
+
+def cmd_job(a) -> int:
+    """`cmr job init SHOT_ROOT`: cmr.jobinit (read-only scan, draft job.yaml + shots.csv)."""
+    from . import jobinit
+    try:
+        return jobinit.run(a.shot_root, a.job_dir, a.shot, a.depth, _roots(a))
+    except ConfigError as e:
+        return _config_error(e)
 
 
 def _frames(v: str) -> tuple[int, int]:
@@ -366,7 +552,18 @@ def _short(path: str, base: str | None) -> str:
 
 def _waive_job(a) -> dict | None:
     """Job of a `cmr waive` run (D31): sets the default -o (the job's waiver file, else
-    ./waivers.yaml) and `a.stamp` (the job id written into each entry; `--any-job` = "*")."""
+    ./waivers.yaml) and `a.stamp` (the job id written into each entry; `--any-job` = "*").
+    A job file with a shot list needs the shot: `--shot`, else the report's summary.shot."""
+    path = find_job(a.job, a.job_dir, a.no_job)
+    shot, report, rshot = getattr(a, "shot", None), getattr(a, "report", None), None
+    if path and report and job_shots(path):
+        try:
+            rshot = json.loads(Path(report).read_text())["summary"].get("shot")
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            rshot = None
+    if shot and rshot and shot != rshot:
+        raise ConfigError(f"the report is from shot {rshot!r} but --shot says {shot!r}")
+    a.shot = shot or rshot
     js = _job(a)
     if a.output is None:
         a.output = js["waivers"] if js else "waivers.yaml"
@@ -523,7 +720,7 @@ def cmd_profiles(a) -> int:
             print("\n".join(list_profiles()))
             return EXIT_PASS
         if a.spec:
-            spec, _ = build_spec(a.spec, a.job)
+            spec, _ = build_spec(a.spec, a.job, shot=getattr(a, "shot", None))
             prof, _ = resolve_profile(a.name, spec)
         else:
             prof, _ = load_profile_raw(a.name)
@@ -593,9 +790,14 @@ def cmd_doctor(a) -> int:
         print(f"{JOB_FILE} in the current folder: none")
     else:
         try:
-            js = job_settings(jf)
-            print(f"{JOB_FILE} in the current folder: {jf}" + (f" (job {js['id']})" if js["id"] else
-                                                                " (no job.id)"))
+            got = job_shots(jf)
+            if got:     # a shot list: validate the list (each shot: `cmr shots list`)
+                print(f"{JOB_FILE} in the current folder: {jf} (shot list {got[0]}, "
+                      f"{len(got[1])} shot(s); `cmr shots list` checks their paths)")
+            else:
+                js = job_settings(jf)
+                print(f"{JOB_FILE} in the current folder: {jf}" + (
+                    f" (job {js['id']})" if js["id"] else " (no job.id)"))
         except ConfigError as e:
             print(f"{JOB_FILE} in the current folder: {jf} - INVALID: {e}")
             ok = False
@@ -736,6 +938,15 @@ def main(argv=None) -> int:
     c.add_argument("--waivers", metavar="FILE", help="waiver file (YAML) from `cmr waive` "
                    f"(default: the job file's `waivers`, else {JOB_FILE}'s folder/waivers.yaml, "
                    "when it exists)")
+    sg = c.add_mutually_exclusive_group()
+    sg.add_argument("--shot", metavar="NAME",
+                    help="check this shot of the job file's shot list (`shots:`): its row fills "
+                         "{shot} in the job file's paths, frames, handles, type and offsets")
+    sg.add_argument("--shots", metavar="A,B,...",
+                    help="check these shots one after the other (one report each)")
+    sg.add_argument("--all-shots", action="store_true",
+                    help="check every shot of the shot list not marked `skip` (one report each, "
+                         "a BATCH summary, exit code = the worst)")
     c.add_argument("--max-findings", type=int, metavar="N",
                    help=f"list at most N problem findings per check, summarise the rest (still "
                         f"counted and in the exit code); 0 = all. Default {DEFAULT_MAX_FINDINGS}, "
@@ -774,6 +985,9 @@ def main(argv=None) -> int:
     w.add_argument("--expires", metavar="YYYY-MM-DD", help="optional last day the waiver applies")
     w.add_argument("-o", "--output", help="waiver file (default: the job's waiver file, else "
                                           "./waivers.yaml)")
+    w.add_argument("--shot", metavar="NAME",
+                   help="the shot (job file with a shot list): its waiver file; default: the "
+                        "report's shot")
     w.add_argument("--any-job", action="store_true",
                    help='stamp the new waivers `job: "*"` (they apply to every job; default: '
                         "the job id of the job file, else of the report)")
@@ -790,7 +1004,28 @@ def main(argv=None) -> int:
     sh.add_argument("name")
     sh.add_argument("--spec")
     sh.add_argument("--job", help="job file merged into --spec")
+    sh.add_argument("--shot", metavar="NAME", help="the shot, when the job file has a shot list")
     pf.set_defaults(func=cmd_profiles)
+
+    sl = sub.add_parser("shots", parents=[lo], help="shot list of a job file: rows, resolved paths")
+    sls = sl.add_subparsers(dest="action", required=True)
+    sll = sls.add_parser("list", parents=[lo, jo],
+                         help="every shot with its row, resolved input paths and whether they exist")
+    sll.add_argument("names", nargs="*", metavar="SHOT", help="only these shots")
+    sl.set_defaults(func=cmd_shots)
+
+    jb = sub.add_parser("job", parents=[lo], help="job setup helpers")
+    jbs = jb.add_subparsers(dest="action", required=True)
+    ji = jbs.add_parser("init", parents=[lo],
+                        help="scan a shot folder (read only) and draft job.yaml + shots.csv")
+    ji.add_argument("shot_root", metavar="SHOT_ROOT", help="the shot's folder on the job storage")
+    ji.add_argument("--job-dir", default=".", metavar="DIR",
+                    help="where to write the draft (default: the current folder); never inside "
+                         "a protected root")
+    ji.add_argument("--shot", metavar="NAME", help="shot name (default: SHOT_ROOT's folder name)")
+    ji.add_argument("--depth", type=int, default=8, metavar="N",
+                    help="folder levels scanned below SHOT_ROOT (default 8)")
+    jb.set_defaults(func=cmd_job)
 
     d = sub.add_parser("doctor", help="check ffmpeg/ffprobe and filters needed by checks", parents=[lo])
     d.set_defaults(func=cmd_doctor)
