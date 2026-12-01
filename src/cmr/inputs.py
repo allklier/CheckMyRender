@@ -90,6 +90,7 @@ class SourceInput:
     file: str
     colour: str | None = None
     offset: int | None = None
+    role: str | None = None                 # "base": the background plate (D41 addendum)
 
     @property
     def name(self) -> str:
@@ -133,8 +134,15 @@ class JobInputs:
                    mattes=[MatteInput(m["folder"], m["pattern"], m.get("channel") or
                                       DEFAULT_MATTE_CHANNEL, m.get("offset"))
                            for m in d.get("mattes") or []],
-                   sources=[SourceInput(s["file"], s.get("colour"), s.get("offset"))
+                   sources=[SourceInput(s["file"], s.get("colour"), s.get("offset"), s.get("role"))
                             for s in d.get("sources") or []])
+
+    def base_index(self) -> int | None:
+        """The background (base) plate: the entry with `role: base`, else the first; None
+        without sources."""
+        if not self.sources:
+            return None
+        return next((i for i, s in enumerate(self.sources) if s.role == "base"), 0)
 
     def has(self, name: str) -> bool:
         return bool({"edit": self.edit, "offline": self.offline, "mattes": self.mattes,
@@ -146,8 +154,8 @@ class JobInputs:
                "mattes": [{"folder": m.folder, "pattern": m.pattern, "channel": m.channel,
                            "offset": m.offset} for m in self.mattes]}
         if self.sources:
-            out["sources"] = [{"file": s.file, "colour": s.colour, "offset": s.offset}
-                              for s in self.sources]
+            out["sources"] = [{"file": s.file, "colour": s.colour, "offset": s.offset,
+                               **({"role": s.role} if s.role else {})} for s in self.sources]
         return out
 
     def read_edit(self, which: str = "edit", fps: Fraction | None = None):

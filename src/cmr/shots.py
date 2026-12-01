@@ -16,9 +16,8 @@ varies per shot lives in the shot list, a CSV the user edits in a spreadsheet:
   base            which inputs.sources entry is this shot's BASE (background) plate: a number
                   = its 1-based position in the job file's list, else a text that must occur in
                   exactly ONE source's file name (e.g. E02). Blank = the job default (the
-                  first entry). Applied by moving that entry to the front of the list.
-                  TODO(base-plate rule, other branch): once inputs.sources has `role: base`,
-                  set role on it (and drop it from the others) instead of reordering.
+                  entry with `role: base`, else the first). Applied by setting `role: base` on
+                  that entry and removing it from the others (the list order is kept).
   skip            yes/x/true/1 = left out of `--all-shots` (blank/no/false/0 = checked).
   notes           free text, ignored by cmr.
   x_<anything>    user columns, ignored by cmr, usable as {shot.x_<anything>}.
@@ -245,7 +244,11 @@ def apply(job: dict, shot: Shot) -> dict:
                                   f"file names ({', '.join(Path(x['file']).name for x in src)}); "
                                   "it must match exactly one (or give its number)")
             k = hits[0]
-        src.insert(0, src.pop(k))       # the base plate = the first entry (see module doc TODO)
+        for i, x in enumerate(src):     # the base plate (D41 addendum): role, order kept
+            if i == k:
+                x["role"] = "base"
+            else:
+                x.pop("role", None)
     off = inp.get("offline")
     if shot.offline_offset is not None:
         if not off:

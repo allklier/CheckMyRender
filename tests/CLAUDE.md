@@ -291,7 +291,11 @@ with `-o`; ~1 s).
   matte PASS / WARN declared none / INFO undeclared, content PASS split screen inferred, offline
   colour INFO only, a wrong plate offset WARNs). Surrogate validation (not a test):
   `tests/offline/make_source_surrogate.py OUTDIR --farm CLIP --city CLIP --other CLIP` then
-  `tests/offline/validate_source.py OUTDIR [--cases ...] [--quality fast|high] [--json F]`.
+  `tests/offline/validate_source.py OUTDIR [--cases ...] [--quality fast|high] [--json F]`;
+  generic split screens: `tests/offline/make_element_surrogate.py OUTDIR --farm CLIP --other
+  CLIP --city CLIP` then `validate_source.py OUTDIR --set generic` (and `--set half` on a
+  make_source_surrogate.py build with `--frames 40 --variants split_clean split_b_acescg
+  split_wrongtake split_b_grade --offlines split_239 split_takeA`).
 - Tier env for tests: a conda env with python 3.12, pyyaml, jsonschema, pytest, ffmpeg 7.1.1,
   py-openimageio, py-opencv, pytorch cpu + the akcommon wheel; run with `PYTHONNOUSERSITE=1
   PYTHONPATH=src <env>/bin/python -m pytest` (a user site numpy otherwise leaks in). Put

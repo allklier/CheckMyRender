@@ -201,7 +201,7 @@ class OfflineColour(AnalysisCheck):
 
 
 SHOT_TYPES = ("plain", "split_screen", "comp")
-MIN_EDGE_MATCH = {"plain": 0.85, "split_screen": 0.5, "comp": 0.5}   # calibration: offline/CLAUDE.md
+MIN_EDGE_MATCH = {"plain": 0.85, "split_screen": 0.25, "comp": 0.25}   # calibration: offline/CLAUDE.md
 MIN_ANY_MATCH = 0.15       # below: "essentially no matching edges", flagged for every shot type
 
 

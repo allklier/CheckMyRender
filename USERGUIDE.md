@@ -784,7 +784,7 @@ XYZ_020_010,,8/8,,,,,x,waiting for the editorial count
 | `type` | `plain`, `split_screen` or `comp` (what the render is relative to the offline); blank = inferred |
 | `matte_offset` | this shot's matte offset (every matte of the shot) |
 | `offline_offset` | this shot's offline offset |
-| `base` | this shot's base (background) plate among `inputs.sources`: its number in the job file's list (`2`), or a text found in exactly one plate's file name (`E02`); blank = the production default (the first source). cmr moves it to the front of the list |
+| `base` | this shot's base (background) plate among `inputs.sources`: its number in the job file's list (`2`), or a text found in exactly one plate's file name (`E02`); blank = the production default (the source with `role: base`, else the first). cmr marks it `role: base` for that shot; `source.colour` warns when the base plate explains less than 40 % of the frame |
 | `skip` | `x`/`yes`: left out of `--all-shots` |
 | `notes` | free text, ignored |
 | `x_...` | your own columns, ignored; usable in the job file as `{shot.x_...}` |

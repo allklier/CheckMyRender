@@ -237,7 +237,8 @@ Files added: `matte.py` (offline bars: detection, comparison, exclusion mask; nu
   no offline structure = SKIPPED. Verdict per shot: < `min_any_match` (0.15) WARN for every
   type; < `min_edge_match[type]` WARN; else PASS with the share. Shot type: job `job.shot_type`
   (set) else inferred (>= 2 `inputs.sources` = split_screen, else plain); message and evidence
-  say which. Defaults `min_edge_match` {plain 0.85, split_screen 0.5 (user), comp 0.5}; plain
+  say which. Defaults `min_edge_match` {plain 0.85, split_screen 0.25, comp 0.25} (split/comp: generic,
+  see "Generic split screens" below); plain
   calibrated below. Params: `final_colour`, `frames_per_shot`, `analysis_width`,
   `min_edge_match`, `min_any_match`, `ncc_min`, `edge_top`. Why a separate check and not a part
   of offline.colour: its verdict is a WARN by design while the colour against a display offline
@@ -272,17 +273,46 @@ from plate A alone (the editor's temp without the split). Renders as in source/C
 | plain, another clip | plain | 0.0 (not aligned) | WARN |
 
 Plain limit 0.85: clean 0.99, the smallest planted element 0.77 (margin 0.08 below, 0.14 above
-clean); a same-setup other take (0.94) is not separable. Split screens at the user's 0.5: a
-missing element on one side (0.645) is NOT caught, a wrong plate is; an offline of one take
-against the split render measures 0.455 here and WARNs (the share depends on where the edges
-are: this offline's strongest edges sit in take A's half): if single-take offlines are normal
-for split screens, 0.4 would pass them (decision for the user). Before the high-pass the same
+clean); a same-setup other take (0.94) is not separable. (The split rows above were measured
+at the first limit 0.5; superseded by the generic 0.25, next section.) Before the high-pass the same
 plain variants measured 0.97 / 0.96 / 0.91 (a blurred element keeps its low frequencies).
 offline.matte: 2.39 as declared PASS (detected 2.388), 1.85 as declared PASS (1.85), 1.85 vs
 declared 2.39 WARN, no bars vs declared 2.39 WARN, 2.39 vs declared none WARN, undeclared INFO
 "add inputs.offline.matte: {aspect: 2.39}"; the burn-in in the bottom bar never broke the
 detection. offline.colour per shot (display offline, single shot): INFO only in every case
 (exposure -0.07..+0.08 to -0.22 stops vs the offline's look), never WARN.
+
+### Generic split screens (user decision 2026-12-01; tests/offline/make_element_surrogate.py)
+Split screens vary (an actor replaced from another take; a region from another take refocused
+and regraded to match; regions from small to most of the frame; more than two plates). Judging
+the merge is the artist's and reviewer's job: for `split_screen` and `comp` offline.content only
+has to stay QUIET on legitimate splits and catch GROSS problems (wrong shot, completely wrong
+plate, no match). One generic limit for both types, 0.25, plus the floor 0.15; the per-type
+distinction stays because plain shots need 0.85. No local (per-element) measure: a missing small
+element is deliberately not caught. Surrogate: plate A farm (S-Log3), plate B a detailed foreground
+clip, plate C city; 1920x1080, 40 frames; regions are irregular soft-edged moving blobs; offlines
+are slap comps (hard seam, element 2/1 px off, no refocus/regrade), display look, 2.39 bars,
+burn-in, +8, or plate A alone (an offline without the split).
+
+| render (offline) | share | at 0.25 |
+|---|---|---|
+| actor element 5 / 12 / 25 / 50 / 70 % (slap) | 0.977 / 0.912 / 1.000 / 1.000 / 1.000 | PASS |
+| actor 25 %, refined seam (slap) | 0.996 | PASS |
+| refocused + regraded region 30 / 60 % (slap without refocus) | 0.977 / 0.983 | PASS |
+| three plates, 2 x 12 % elements (slap) | 0.989 | PASS |
+| half split (slap) / B graded / B read as ACEScg | 0.964 | PASS |
+| actor 5 / 25 / 70 % vs plate-A-only offline | 0.924 / 0.610 / 0.347 | PASS |
+| refocus 60 % vs plate-A-only offline | 0.498 | PASS |
+| three plates vs plate-A-only / half split vs take-A offline | 0.560 / 0.460 | PASS |
+| GROSS: whole render another shot (2-plate offline) | 0.0 (not aligned) | WARN |
+| GROSS: half split, plate B replaced by another clip | 0.159 | WARN |
+| GROSS: whole render = plate C (3-plate offline) | 0.586 | PASS (caught by source.colour's base rule) |
+
+Clean false positives at 0.25: 0 of 16 variants (lowest legitimate share 0.347: the 70 % region
+against an offline without the split, margin 0.10). Gross faults: 2 of 3 by content (margins
+0.25 and 0.09 below the limit); the third (render = the plate of a small element) is structure
+the slap offline partly contains and is caught by the base-plate rule (source.colour, base share
+0.0). The old 0.5 would have WARNed 4 legitimate variants (0.35-0.46).
 
 ## Known limits / open
 - Partial-frame confusion (one comp element in the wrong space) is outvoted by the robust

@@ -348,9 +348,9 @@ class DarkFringe(AnalysisCheck):
   goes into paths), frames (required COLUMN; int >= 1), handles (`H/T` or `N`; `head` = H),
   type (plain|split_screen|comp), matte_offset, offline_offset (ints, may be negative), base
   (base plate: digits = 1-based position in `inputs.sources`, else a substring that must occur
-  in exactly ONE source file NAME after substitution; the entry is MOVED TO THE FRONT, since the
-  first source is the base plate; TODO at merge with the base-plate-rule branch: set its
-  optional `role: base` instead and drop the reorder), skip
+  in exactly ONE source file NAME after substitution; that entry gets `role: base` and the
+  others lose theirs, the order is kept; without a base cell the job's `role: base`, else the
+  first source, is the base plate), skip
   (yes/y/x/true/1/skip vs blank/no/n/false/0), notes (ignored); user columns `x_*` (ignored,
   usable as tokens). Unknown/duplicate/missing columns, a header-less column, extra cells, a
   duplicate shot = ConfigError. Blank cell = not set.

@@ -26,10 +26,11 @@ LOG = log.get("check.source.colour")
 _num = {"type": "number", "exclusiveMinimum": 0}
 _sev = {"type": "string", "pattern": "^(?i:pass|info|warn|fail)$"}
 FRAMES = {"high": 8, "fast": 3}
-DEFAULTS = {"analysis_width": 640, "min_share": 0.02, "name_ratio": 0.6, "name_max_de": 2.0,
+DEFAULTS = {"analysis_width": 640, "min_share": 0.005, "name_ratio": 0.6, "name_max_de": 2.0,
             # limits calibrated on the surrogate (source/CLAUDE.md "Validation")
             "warn_stops": 1.0, "warn_balance_pct": 15.0, "warn_de": 8.0,
-            "info_stops": 0.1, "info_balance_pct": 2.0, "info_de": 1.0}
+            "info_stops": 0.1, "info_balance_pct": 2.0, "info_de": 1.0,
+            "min_base_share": 0.40}
 MAX_ALIGN_SCALE = 0.1      # a plate may be scaled by at most +-10 % ...
 MAX_ALIGN_SHIFT = 0.1      # ... and moved by at most 10 % of the width ("small transforms")
 
@@ -228,7 +229,8 @@ class SourceColour(AnalysisCheck):
         min_share={"type": "number", "minimum": 0, "maximum": 1},
         name_ratio=_num, name_max_de=_num, warn_stops=_num, warn_balance_pct=_num, warn_de=_num,
         info_stops=_num, info_balance_pct=_num, info_de=_num,
-        moderate_severity=_sev, not_found_severity=_sev)
+        min_base_share={"type": "number", "minimum": 0, "maximum": 1},
+        moderate_severity=_sev, not_found_severity=_sev, split_not_found_severity=_sev)
 
     def taps(self, ctx):
         out = super().taps(ctx)               # SKIPPED without sources / modules
@@ -246,9 +248,11 @@ class SourceColour(AnalysisCheck):
 
     def evaluate(self, ctx, candidates):
         from .colour import plain
+        from ..offline.check import shot_type
         res = getattr(self, "_last", {})
         out = []
         p = ctx.params
+        typ, how = shot_type(ctx)
         for c in candidates:
             e = c.evidence[0]
             who = f"source {e['source']} ({e['file']}, {e['colour']})"
@@ -258,11 +262,17 @@ class SourceColour(AnalysisCheck):
                 out.append(ctx.finding(f"{who}: not judged: {e['skip']}", Severity.SKIPPED, **kw))
                 continue
             if e.get("not_found"):
-                sev = p.get("not_found_severity", "warn")
+                if typ == "plain":
+                    sev = p.get("not_found_severity", "warn")
+                    why = "not the plate in this render, a wrong frame offset or a strong reposition?"
+                else:   # split screens / comps legitimately refocus, regrade or move a region
+                    sev = p.get("split_not_found_severity", "info")
+                    why = (f"expected in a {typ.replace('_', ' ')} when the plate's region was "
+                           f"refocused, regraded or transformed in the comp ({how}); its colour "
+                           f"is not judged")
                 out.append(ctx.finding(
                     f"{who}: explains only {e['share'] * 100:.1f} % of the render ({e['samples']} "
-                    f"samples): not the plate in this render, a wrong frame offset or a strong "
-                    f"reposition?", Severity.parse(sev), **kw))
+                    f"samples): {why}", Severity.parse(sev), **kw))
                 continue
             rel = e["relationship"]
             share = f"explains {e['share'] * 100:.0f} % of the frame"
@@ -286,6 +296,9 @@ class SourceColour(AnalysisCheck):
             else:
                 out.append(ctx.finding(f"{who}: render matches the source ({nums}); {share}",
                                        Severity.PASS, **kw))
+        base = self._base(ctx, candidates, p)
+        if base:
+            out.append(base)
         if candidates and "unexplained_share" in res:
             out.append(ctx.finding(
                 f"{len(candidates)} source plate(s) on {len(res['frames'])} frame(s); "
@@ -293,3 +306,30 @@ class SourceColour(AnalysisCheck):
                 f"elements, CG, seams: left out)", Severity.PASS,
                 evidence=[{"kind": "summary", **{k: v for k, v in res.items() if k != "sources"}}]))
         return out
+
+    def _base(self, ctx, candidates, p):
+        """D41 addendum (user rule): on a shot with two or more plates the background (base)
+        plate (`role: base`, else the first entry) must explain at least `min_base_share` of
+        the frame (owned tiles over the whole picture of the sampled frames, slate excluded);
+        less suggests the render does not match its plates."""
+        if len(candidates) < 2:
+            return None
+        k = ctx.inputs.base_index()
+        e = candidates[k].evidence[0]
+        if e.get("skip"):
+            return None
+        lim = p.get("min_base_share", DEFAULTS["min_base_share"])
+        share = e.get("share") or 0.0
+        ev = [{"kind": "base", "source": k + 1, "file": e["file"], "share": share,
+               "min_base_share": lim,
+               "role": "set" if ctx.inputs.sources[k].role == "base" else "first entry"}]
+        kw = dict(frame_start=candidates[k].frame_start, frame_end=candidates[k].frame_end,
+                  evidence=ev)
+        if share < lim:
+            return ctx.finding(
+                f"background plate (source {k + 1}, {e['file']}) explains only {share * 100:.0f} % "
+                f"of the frame (expected >= {lim * 100:.0f} %): the render may not match its "
+                f"plates", **kw)
+        return ctx.finding(f"background plate (source {k + 1}, {e['file']}) explains "
+                           f"{share * 100:.0f} % of the frame (>= {lim * 100:.0f} %)",
+                           Severity.PASS, **kw)
