@@ -237,11 +237,20 @@ to run with a writable "protected" folder (guards).
   skipped without): clean passes and each defect = exactly one slate.content FAIL on the
   right field at 4096x2304 and 1920x1080; version from a version folder (folder_regex); the
   `templates/comp_job` set end to end (shot list row via `--shot`, input pick, JPEG offline, matte offset). Runtime ~35 s.
+- Narrow zeros (D27 addendum 2): `make_exr_slate.py --shot S --version N --value-font
+  PATH[@INSTANCE]` (and `make(..., overrides={FIELD: value})`); `NARROW_ZERO_FONT` = Ubuntu
+  Condensed (system font, test skipped without it). `tests/test_slate_zeros_media.py` (slow,
+  ~70 s; tesseract): 4 zero-heavy clean slates x 2 sizes give no WARN/FAIL, planted wrong
+  VERSION / SHOT NAME / FILE NAME / FRAME RANGE each FAIL. `tests/unit/test_slate_zeros.py`
+  (smoke parts): zero-run compare rules, regex confusable, template reread defaults, re-read
+  selection with the fake reader (`fake_ocr[("reread", frame, FIELDNAME)]`; crop/re-read calls
+  are collected in `fake_ocr["rereads"]`, not in `calls`).
 
 Shot list (job.yaml `shots:`): `tests/unit/test_shot_list.py` (no media: header-only EXR; smoke =
 one row equals the hand-written per-shot job file, a job file without a list is unchanged; CSV
 validation with row numbers, tokens and regex escaping, cell overrides, frames rules, waive picks
-the report's shot, `cmr shots list`, batch with config errors), `tests/unit/test_job_init.py`
+the report's shot, `cmr shots list`, batch with config errors; smoke: per-shot `mattes` none /
+`sources` selection, base must be selected, inferred type counts the selected plates), `tests/unit/test_job_init.py`
 (read-only scan, draft contents, no overwrite, protected root), `tests/test_shot_list_media.py`
 (ffmpeg EXR sequences: `--shot`, `--all-shots` with a short render FAIL and a skip row, `--shots`
 with `-o`; ~1 s).

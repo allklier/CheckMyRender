@@ -119,9 +119,18 @@ profile with only slate/metadata checks decodes 2 frames, not the file.
 - Confusable classes {0,O,o}, {1,I,l,|,i}, {5,S,s}, {2,Z,z}, {8,B}, applied before case folding
   (so upper `L` is not `1`). Equal only under the classes -> `confusable_severity` (INFO) naming
   the positions; never a mismatch.
+- Narrow zeros (D27 addendum 2): in `title`/`id`/`integer` comparisons and `expect_regex`
+  fields a run of `0`/`O`/`o` holding at least one LETTER O may stand for 1..len(run) zeros
+  (`compare.zero_variants`, the run may also stay as read, max 64 variants): `DWA_0O67_O60` =
+  DWA_067_060, `vOO05` = v005 -> `confusable` (INFO, positions of the look-alike letters). A
+  run of digit zeros only is exact (`100` is never `10`), so a confident other shot/version
+  stays a mismatch. slate.consistency tries the variants of both frames' reads. Before this,
+  `expect_regex` fields (FILE NAME) had no confusable rule at all (a `vO08` read FAILed while
+  the same read of a `title` field was INFO): now consistent.
 - Uncertain: a mismatch where a word of the read has confidence < `min_confidence` (60) ->
-  `uncertain_severity` (WARN) "uncertain read ... check by eye", not a content error. Same for
-  a two-frame disagreement.
+  `uncertain_severity` (INFO since D27 addendum 2, was WARN) "uncertain read ... check by
+  eye", not a content error. Same for a two-frame disagreement and slate.claims. Only a
+  CONFIDENT mismatch reaches the check severity (FAIL).
 - TITLE mismatch with the default expectation `{file.stem}` -> "wrong slate or renamed file";
   the remaining fields are still compared against the row picked from the actual filename.
   `id` mismatches read "slate does not match the file". AD-ID row vs filename disagreement
@@ -129,8 +138,8 @@ profile with only slate/metadata checks decodes 2 frames, not the file.
 
 ## Params (profile)
 Common: `slate` ("${spec.slate}", required), `tesseract`, `psm` (3), `lang` (eng),
-`ocr_timeout` (60), `split_tolerance_frames` (0, see Reading), `min_confidence` (60), `uncertain_severity` (warn), `confusable_severity`
-(info), `field_severity` {FIELD|row: sev} (replaces the check severity for that evidence kind).
+`ocr_timeout` (60), `split_tolerance_frames` (0, see Reading), `min_confidence` (60), `uncertain_severity` (info; was warn), `confusable_severity`
+(info), `reread` (true), `reread_height` (REREAD_HEIGHT px, see "Narrow zeros"), `field_severity` {FIELD|row: sev} (replaces the check severity for that evidence kind).
 - slate.content: `job` ("${spec.job}"), `deliverables` ("${spec.deliverables}"), `tags`
   (filename tags, only for match generated_name), `date` {mode ignore|format|window|equals_row
   (default window), format YYYYMMDD|YYYY-MM-DD|MM/DD/YYYY|M/D/YYYY|DD.MM.YYYY|MM/DD/YY|M/D/YY,
@@ -279,6 +288,48 @@ edge (median right edge of whole labels and label prefixes, +-1 label height); a
 starts with a label word (e.g. `third value` next to a THIRD field) starts right of that edge
 and is never split. Verified on the real slate (all 8 fields paired); regression test
 `test_aligned_label_merged_with_value_is_split` (geometry of that slate, fictional values).
+
+## Narrow zeros: second read of ID fields and the severity policy (D27 addendum 2, built 2026-12-01)
+Problem (real production slate, NDA: numbers only): the value font has a zero narrower than the
+label font's O; tesseract 5.5.2 read value zeros as `O` or doubled them (`DWA_0O67_O60`,
+`DWA_O002_148_vOO05_am`, `vO08`), mostly at confidence 14-40, once confidently.
+- **Severity policy (user):** only a CONFIDENT mismatch reaches the check severity (FAIL).
+  `uncertain_severity` and `confusable_severity` both default to INFO "check by eye"
+  (base.DEFAULTS; profile params as before). Narrow-zero runs are `confusable` (see Comparison
+  rules), now also for `expect_regex` fields (FILE NAME) and both directions in
+  slate.consistency.
+- **Second read (`reader.reread_fields`, after pairing, per frame):** for every field the
+  template marks (`reread`; default id, integer, expect_regex; comp template sets it on the
+  `title` SHOT NAME) that has a value box (`FieldRead.box`: the value segment's words; a
+  label_colon value glued to its label has none), ffmpeg crops the OCR PNG (margin 0.6 x box
+  height), scales with lanczos so the box is `reread_height` px high (default 36), tesseract
+  `--psm 7` with `-c tessedit_char_whitelist=` the field's `charset` (+ space). Verified:
+  `tesseract --print-parameters` lists `tessedit_char_whitelist`; the LSTM engine honours it
+  (digits-only whitelist turned `12/12` into `1212`); a character FORCED by the whitelist gets
+  conf 0 (so the space is always allowed); `--oem 0` is not available (the bundled eng data
+  is LSTM-only: "legacy engine requested, but components are not present"). Scale flag:
+  `ffmpeg -h filter=scale` / `-sws_flags` lists `lanczos` (6.1.1). Default charsets: integer
+  `0123456789/vV`, others ASCII letters + digits + `_-` (no `.`: Ubuntu Condensed `_` was read
+  as `.`; whitelist without `.` 198/200 vs 196/200 with).
+- **Which read is used:** the re-read whenever it read text, except an uncertain re-read
+  (< min_confidence) against a confident page read; the other read goes into the finding
+  evidence (`read`: page|reread, `other_read` {source, text, conf}). Choosing by higher
+  confidence was measured and rejected (page reads are often confidently wrong on condensed
+  fonts: Ubuntu Condensed 188-191/200 vs 198-199/200 always-re-read; Liberation Sans Narrow
+  200 either way).
+- **Measurements (synthetic gray slates, scratch harness, 20 random zero-heavy value sets x
+  4096x2304 + 1920x1080 x 5 fields = 200 reads; tesseract 5.5.2 eng LSTM):** page read exact:
+  DejaVu Sans 196/200 (doubled zeros in `_v00N`: `vOO1l`, `v0O0O1`), Ubuntu Condensed 153/200
+  (mostly `_` read as `.`), Liberation Sans Narrow 200/200. Re-read by text height: DejaVu
+  200/200 at 24-48 px (native size 199/200); Ubuntu Condensed 188 (24 px), 196 (28), 186 (32),
+  193-199 (36), 195 (40), 179 (48), native 174; ENLARGING the crop 2-4x made reads worse
+  (DejaVu 70/80 and 57/80 at 2x and 4x vs 79/80 native). 36 px chosen. End to end (EXR slates,
+  make_exr_slate `--value-font` Ubuntu Condensed, 8 zero-heavy shots x 2 sizes, comp template,
+  80 reads): reread off 66/80 exact (14 INFO findings), on (36 px) 79/80 (1 INFO, 0 WARN/FAIL);
+  at 28 px a confident `3/8` for HANDLES 8/8 appeared on 8 slates (FAIL): the height matters.
+- Cost: one ffmpeg crop + one tesseract line run per re-read field and frame (~0.1-0.2 s each).
+- UNVERIFIED: the real production slate (NDA; the main thread re-runs it); movie slates with a
+  re-read AD-ID on real spots; the chosen height on other fonts.
 
 ## Limits / not handled
 - EXR sequences: the 1-frame comp slate verified on synthetic slates only.

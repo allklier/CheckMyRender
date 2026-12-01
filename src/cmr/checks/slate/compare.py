@@ -18,6 +18,12 @@
 Confusable classes (same glyph in slate fonts, no OCR can tell them apart): {0,O}, {1,I,l,|},
 {5,S}, {2,Z}, {8,B}. A value equal only under the classes is `confusable` (reported INFO with
 the positions), never a mismatch.
+Narrow zeros (D27 addendum 2): a slate font whose zero is narrower than the letter O makes
+tesseract read a zero as `O` and often DOUBLE it (`DWA_0O67_O60` for DWA_067_060, `vOO05` for
+v005). In id/title/integer/regex comparisons a run of zeros and O's that holds at least one
+LETTER O (`0O`, `OO`, `O`) may stand for 1..len(run) zeros (`zero_variants`); a match that
+needs this is `confusable` too. A run of digit zeros only is exact (`100` never equals `10`),
+so a confident other number stays a mismatch.
 """
 from __future__ import annotations
 
@@ -101,8 +107,45 @@ class Result:
         return self.status != "mismatch"
 
 
+_ZRUN = re.compile(r"[0Oo]+")
+MAX_ZERO_VARIANTS = 64
+
+
+def zero_variants(read: str) -> list[str]:
+    """The read with each run of `0`/`O`/`o` that holds a LETTER O kept as read or replaced by
+    1..len(run) zeros (all combinations, capped at MAX_ZERO_VARIANTS; the read itself is not
+    included). `vOO05` -> v05, v005, v0005; `XYZ_100` -> [] (digit zeros only: nothing to
+    vary); `v0O8_jo` -> the `o` of the suffix may stay a letter."""
+    s = str(read or "")
+    runs = [m for m in _ZRUN.finditer(s) if any(c in "Oo" for c in m.group())]
+    out = [""]
+    pos = 0
+    for m in runs:
+        opts = [m.group()] + ["0" * k for k in range(1, len(m.group()) + 1)]
+        out = [o + s[pos:m.start()] + z for o in out for z in opts][:MAX_ZERO_VARIANTS]
+        pos = m.end()
+    return [v for v in (o + s[pos:] for o in out) if v != s] if runs else []
+
+
+def _positions(read: str) -> list[int]:
+    """1-based positions of the letter O/o and other look-alike letters in the read."""
+    return [i + 1 for i, c in enumerate(str(read or "")) if not c.isdigit()
+            and _CLASS.get(c, c).isdigit()]
+
+
 def compare(expected: str, read: str, ftype: str = "text") -> Result:
     a, b = canon(expected, ftype), canon(read, ftype)
+    if a == b:
+        return Result("match")
+    res = _compare_classes(expected, read, ftype, a, b)
+    if res.status == "mismatch" and ftype in _CONFUSABLE_TYPES + ("integer",):
+        for v in zero_variants(read):       # narrow zeros read as O / doubled (module doc)
+            if _compare_classes(expected, v, ftype, a, canon(v, ftype)).status != "mismatch":
+                return Result("confusable", _positions(read))
+    return res
+
+
+def _compare_classes(expected: str, read: str, ftype: str, a: str, b: str) -> Result:
     if a == b:
         return Result("match")
     if ftype == "integer":
@@ -130,6 +173,11 @@ def norm_regex_read(read: str) -> str:
 def compare_regex(pattern: str, read: str) -> Result:
     """Template `expect_regex`: fullmatch of the normalised read, case-insensitive. The caller
     renders `{ns.key}` tokens into the pattern with their values escaped (re.escape) and
-    normalised like the read (so `ABC_012` in a token also matches a read `ABC 012`)."""
-    return Result("match" if re.fullmatch(pattern, norm_regex_read(read), re.IGNORECASE)
-                  else "mismatch")
+    normalised like the read (so `ABC_012` in a token also matches a read `ABC 012`). A read
+    that matches only with letter-O runs taken as zeros (narrow zeros, `zero_variants`) is
+    `confusable` (positions of the O's)."""
+    if re.fullmatch(pattern, norm_regex_read(read), re.IGNORECASE):
+        return Result("match")
+    if any(re.fullmatch(pattern, norm_regex_read(v), re.IGNORECASE) for v in zero_variants(read)):
+        return Result("confusable", [i + 1 for i, c in enumerate(str(read)) if c in "Oo"])
+    return Result("mismatch")

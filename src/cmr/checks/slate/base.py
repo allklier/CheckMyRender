@@ -15,13 +15,18 @@ OCR_PROPS = {
     # slate/black split may be up to N frames earlier than the spec says (reader.slate_frames)
     "split_tolerance_frames": {"type": "integer", "minimum": 0},
     "min_confidence": {"type": "number", "minimum": 0, "maximum": 100},
+    # D27 addendum 2: second OCR of the template's reread fields (reader.reread_fields)
+    "reread": {"type": "boolean"},
+    "reread_height": {"type": "integer", "minimum": 8, "maximum": 400},
     "uncertain_severity": _SEV,                  # low-confidence read that decides a problem
     "confusable_severity": _SEV,                 # equal only under confusable classes
     # problem severity per field (evidence kind), e.g. {AD-ID: fail, CLIENT: warn}; replaces
     # the check severity for that field (not the uncertain/confusable severities)
     "field_severity": {"type": "object", "additionalProperties": _SEV},
 }
-DEFAULTS = {"min_confidence": 60, "uncertain_severity": "warn", "confusable_severity": "info"}
+# D27 addendum 2 (user, 2026-12-01): only CONFIDENT mismatches fail; a low-confidence read
+# or a match only under confusable characters is INFO "check by eye"
+DEFAULTS = {"min_confidence": 60, "uncertain_severity": "info", "confusable_severity": "info"}
 
 
 def schema(**extra) -> dict:

@@ -1125,7 +1125,7 @@ what is different from its parent.
 | `log_interim` | log-encoded interims | `colour_interim` + colour tags INFO, black runs off, dark edges hidden |
 | `spot_render` | a slated spot right after the render | settings, layout, filename, decode errors and "is there a slate" only (section 14) |
 | `spot_review` | a slated spot before agency/client review | `final` + the slate checks; picture checks fast; loudness and bars WARN; AD-ID, title and duration mismatches FAIL (section 14) |
-| `spot_delivery` | a slated spot for delivery | `spot_review`, everything high and FAIL (dates and uncertain OCR reads stay WARN) (section 14) |
+| `spot_delivery` | a slated spot for delivery | `spot_review`, everything high and FAIL (dates stay WARN, uncertain OCR reads INFO "check by eye") (section 14) |
 
 Colour tags: in `final`, `release` and `spot_delivery` every colour mismatch (primaries,
 transfer, matrix, range) is a FAIL; in `review_internal` a range mismatch and the others are
@@ -2275,9 +2275,20 @@ quick start B (section 3).
   mismatch.
 - **Blank = not checked.** A field with no expectation (blank in job.yaml or CSV) is not
   checked; `"<empty>"` means the slate field must be empty.
-- **Uncertain reads**: OCR words below confidence 60 give a WARN "check by eye", not a content
-  error. On the real slates tried so far the Ad-ID line was read at confidence 37-57, so a wrong
-  Ad-ID there shows as an uncertain-read WARN rather than a FAIL; look at the slate frame.
+- **Uncertain reads**: OCR words below confidence 60 give an INFO "check by eye", not a content
+  error (only a confident mismatch FAILs; set `uncertain_severity: warn` in a profile to make
+  them WARN). On the real slates tried so far the Ad-ID line was read at confidence 37-57, so a
+  wrong Ad-ID there shows as an uncertain-read INFO rather than a FAIL; look at the slate frame.
+- **Look-alike characters**: `0`/`O`, `1`/`I`/`l`, `5`/`S`, `2`/`Z`, `8`/`B` cannot be told
+  apart in many slate fonts. A value that matches only when they are swapped is INFO "check by
+  eye". Slate fonts with a narrow zero make the OCR read a zero as `O` or `OO` (`XYZ_0O67_O60`
+  for XYZ_067_060, `vOO05` for v005): also INFO, never FAIL. A confidently read other shot or
+  version (`XYZ_067_070`, `v006`) still FAILs.
+- **Second read of ID fields**: id, integer and `expect_regex` fields (shot, version, file name,
+  frame range, handles, Ad-ID) are read a second time on their own (the value box scaled to a
+  standard text height, one line, only the characters such a value can have); that read is
+  used. The finding shows both reads. Profile params `reread` (true) and `reread_height` (36);
+  a template field takes `reread: true|false` and `charset` (the allowed characters).
 - **DATE** (default `spot_review` rule): format and within 30 days of the file's own date
   (container `creation_time`, else modification time); WARN, because file dates change when
   files are copied.
@@ -2406,8 +2417,8 @@ outside the window are each caught. Real comp slates: UNVERIFIED.
 
 Set them under the check id in your profile (a misspelt name is an error, section 7). Common:
 `slate` (`"${spec.slate}"`, required), `tesseract` (path), `min_confidence` (60),
-`uncertain_severity` (warn), `confusable_severity` (info), `field_severity` ({FIELD: severity}),
-`split_tolerance_frames` (0), `psm` (3), `lang` (eng), `ocr_timeout` (60 s). `slate.content`:
+`uncertain_severity` (info), `confusable_severity` (info), `field_severity` ({FIELD: severity}),
+`reread` (true), `reread_height` (36 px), `split_tolerance_frames` (0), `psm` (3), `lang` (eng), `ocr_timeout` (60 s). `slate.content`:
 `job`, `deliverables`, `tags`, `date` ({mode: ignore|format|window|equals_row, format,
 window_days, severity}). `slate.claims`: `tolerance_frames` (0), `check_filename` (true).
 `slate.bars`: `tolerance` (2), `chroma_tolerance`, `missing_severity` (warn).
@@ -2611,7 +2622,7 @@ Start with `cmr doctor`, then `cmr profiles show PROFILE --spec SPEC`.
 | `FAIL    timing.timecode_start: no embedded timecode (no tmcd track / timecode tag)` | MP4 or a file without timecode | `timing.timecode_start: {enabled: false}` for such deliverables |
 | `slate not read: tesseract not found ...` | slate checks without tesseract | install it (the installer does), set `CMR_TESSERACT`, section 14 |
 | `FAIL    slate.claims: slate LENGTH '15s' = 450 frames ... but the program is ...` | the slate says a different length than the file has | the slate or the file is wrong |
-| `WARN ... uncertain read ... check by eye` | OCR confidence under 60 | look at the slate frame at the timecode shown |
+| `INFO ... uncertain read ... check by eye` | OCR confidence under 60 | look at the slate frame at the timecode shown |
 | colour WARNs `(untagged...)` on ProRes on Rocky only | ffprobe 5.1 reads the ProRes frame header, 6.1 falls back to the MOV tag | check the render's colour tagging; compare `cmr probe` on both machines; install without `--use-system-ffmpeg` (7.1.1 everywhere) |
 | `error: reports/... differs from the file in the report (identity)` from `cmr waive` | the media changed or moved since the report | re-run `cmr check`, then `cmr waive` from the same folder |
 

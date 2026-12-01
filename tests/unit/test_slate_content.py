@@ -84,13 +84,18 @@ def test_job_expect_override_and_null(fake_ocr, tmp_path):
         run_check(chk, ctx)
 
 
-def test_confusable_is_info_and_uncertain_is_warn(fake_ocr, tmp_path):
+def test_confusable_is_info_and_uncertain_is_info(fake_ocr, tmp_path):
+    """D27 addendum 2: an uncertain read is INFO 'check by eye' by default (was WARN); the
+    profile param `uncertain_severity` still raises it."""
     fake_ocr[1] = fake_ocr[148] = page(**{"AD-ID": "ABCDl234S67H"}, CLIENT="Sample Burgrs",
                                        _conf={"Burgrs": 40})
     chk, ctx = ctx_for(tmp_path, "slate.content")
     out = kinds(run_check(chk, ctx))
     assert out["AD-ID"].severity == Severity.INFO and "positions [5, 9]" in out["AD-ID"].message
-    assert out["CLIENT"].severity == Severity.WARN and "uncertain" in out["CLIENT"].message
+    assert out["CLIENT"].severity == Severity.INFO and "uncertain" in out["CLIENT"].message
+    assert "check by eye" in out["CLIENT"].message
+    chk, ctx = ctx_for(tmp_path, "slate.content", extra={"uncertain_severity": "warn"})
+    assert kinds(run_check(chk, ctx))["CLIENT"].severity == Severity.WARN
 
 
 def test_better_frame_wins(fake_ocr, tmp_path):
@@ -149,7 +154,7 @@ def test_claims_uncertain_duration_and_tokens(fake_ocr, tmp_path):
     fake_ocr[1] = fake_ocr[148] = page(DURATION="760", _conf={"760": 41})
     chk, ctx = ctx_for(tmp_path, "slate.claims")
     (f,) = run_check(chk, ctx)
-    assert f.severity == Severity.WARN and "uncertain read" in f.message
+    assert f.severity == Severity.INFO and "uncertain read" in f.message   # D27 addendum 2 (was WARN)
     from cmr.checks.slate.claims import duration_seconds, tokens
     assert [duration_seconds(x) for x in (":60", "60", "1:00", ":30", "abc")] == [60, 60, 60, 30, None]
     assert set(tokens("X_ProRes HQ_1080p_29.97_25fps_H.264_2997")) == {

@@ -60,6 +60,9 @@ class FieldRead:
     text: str                                       # "" = label found, value empty
     words: list[tuple[str, float]] = field(default_factory=list)
     line: int | None = None                         # label line number, top to bottom
+    box: tuple[int, int, int, int] | None = None    # value x0, y0, x1, y1 (OCR image pixels)
+    source: str = "page"                            # page | reread (reader.reread_fields)
+    alt: dict | None = None                         # the other read {source, text, conf}
 
     @property
     def min_conf(self) -> float | None:
@@ -103,10 +106,16 @@ def parse_tsv(text: str) -> list[Word]:
     return out
 
 
-def run(image: str, binary: str, psm: int = 3, lang: str = "eng", timeout: int = 60) -> list[Word]:
+def run(image: str, binary: str, psm: int = 3, lang: str = "eng", timeout: int = 60,
+        whitelist: str | None = None) -> list[Word]:
+    """Words of `image` (tesseract TSV, level 5). `whitelist`: `-c tessedit_char_whitelist=...`
+    (tesseract 5.5.2: the parameter is listed by `tesseract --print-parameters` and honoured by
+    the LSTM engine, verified by effect: a digits-only whitelist turned `12/12` into `1212`;
+    a character forced by the whitelist gets confidence 0, so the space is always allowed)."""
     env = {**os.environ, "OMP_THREAD_LIMIT": "1"}
+    wl = ["-c", f"tessedit_char_whitelist={whitelist}"] if whitelist else []
     try:
-        p = log.run(LOG, [binary, str(image), "stdout", "--psm", str(psm), "-l", lang, "tsv"],
+        p = log.run(LOG, [binary, str(image), "stdout", "--psm", str(psm), "-l", lang, *wl, "tsv"],
                     "tesseract", warn_stderr=False, capture_output=True, text=True, env=env,
                     timeout=timeout)
     except subprocess.TimeoutExpired:
@@ -144,6 +153,12 @@ def segments(words: list[Word]) -> list[dict]:
     return [{"text": " ".join(w.text for w in s), "x0": min(w.x for w in s),
              "x1": max(w.x + w.w for w in s), "cy": statistics.mean(w.cy for w in s),
              "h": statistics.median(w.h for w in s), "words": s, "line": li} for li, s in segs]
+
+
+def box_of(ws: list[Word]) -> tuple[int, int, int, int]:
+    """x0, y0, x1, y1 of the words."""
+    return (min(w.x for w in ws), min(w.y for w in ws), max(w.x + w.w for w in ws),
+            max(w.y + w.h for w in ws))
 
 
 def drop_region(words: list[Word], box: dict | None, width: int, height: int) -> list[Word]:
@@ -211,12 +226,14 @@ def pair_colon(words: list[Word], tpl: Template) -> dict[str, FieldRead]:
                 continue
             name, value = got
             nxt = row[i + 1] if i + 1 < len(row) else None
+            box = None
             if not value and nxt is not None and _label_start(nxt["words"], tpl) is None:
                 value = [(w.text, w.conf) for w in nxt["words"]]
+                box = box_of(nxt["words"])        # a value glued to its label has no own box
                 i += 1                            # the next segment is this label's value
             starts.append(name)
             if name not in out:
-                out[name] = FieldRead(" ".join(t for t, _ in value), value)
+                out[name] = FieldRead(" ".join(t for t, _ in value), value, box=box)
             i += 1
     if not starts:
         return {}
@@ -317,12 +334,12 @@ def pair_aligned(words: list[Word], tpl: Template) -> dict[str, FieldRead]:
         v = value(lab)
         out[name] = FieldRead(v["text"] if v else "",
                               [(w.text, w.conf) for w in v["words"]] if v else [],
-                              line=column.index(lab) + 1)
+                              line=column.index(lab) + 1, box=box_of(v["words"]) if v else None)
     for name, f in tpl.fields.items():   # alternative key: N-th line of the label column
         if f.get("line") and name not in out and f["line"] <= len(column):
             lab = column[f["line"] - 1]
             v = value(lab)
             out[name] = FieldRead(v["text"] if v else "",
                                   [(w.text, w.conf) for w in v["words"]] if v else [],
-                                  line=f["line"])
+                                  line=f["line"], box=box_of(v["words"]) if v else None)
     return out
