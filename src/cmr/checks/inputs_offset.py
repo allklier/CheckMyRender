@@ -57,20 +57,24 @@ def similarity(e, g) -> float | None:
     return float((e * g).sum() / np.sqrt(ee * gg))
 
 
-def measure(frames, final_numbers, matte, mseq, msrc, samples, search, width, min_margin):
+def measure(frames, final_numbers, matte, mseq, msrc, samples, search, width, min_margin,
+            edges=None):
     """-> {centre, scores {offset: mean similarity}, frames [render numbers used], best,
     runner_up, margin, measured (offset or None), reason}. `final_numbers(i)` = render frame
-    number of file frame i as MatteInput.pair counts it (EXR: first + i; movie: matte first + i)."""
+    number of file frame i as MatteInput.pair counts it (EXR: first + i; movie: matte first + i).
+    `matte` = the input (its `offset` is the search centre); `edges(k)` = edge map of the
+    input's file frame k (default: alpha edges of the matte's channel)."""
     import numpy as np
     centre = matte.offset or 0
     cands = list(range(centre - search, centre + search + 1))
     cache = {}
+    if edges is None:
+        def edges(k):
+            return edges_alpha(msrc.read(k, channels=(matte.channel,), width=width)[..., 0])
 
     def alpha_edges(num):
         if num not in cache:
-            k = num - mseq.first
-            cache[num] = None if num not in mseq.names else \
-                edges_alpha(msrc.read(k, channels=(matte.channel,), width=width)[..., 0])
+            cache[num] = None if num not in mseq.names else edges(num - mseq.first)
         return cache[num]
 
     per = {d: [] for d in cands}
@@ -125,15 +129,24 @@ class MatteOffset(AnalysisCheck):
         min_margin={"type": "number", "minimum": 0},
         mismatch_severity={"type": "string", "pattern": "^(?i:info|warn|fail)$"})
 
-    def analyse(self, ctx, frames):
-        p = ctx.params
-        n = p.get("frames", DEFAULTS["frames"][ctx.quality])
+    frames_default = DEFAULTS["frames"]
+
+    def _samples(self, ctx, frames):
+        n = ctx.params.get("frames", self.frames_default[ctx.quality])
         tl = ctx.timeline
         a = tl.program_start if tl.program_start is not None else 0
         b = tl.program_end if tl.program_end is not None else frames.count - 1
         avail = [i for i in frames.available if a <= i <= b] or list(frames.available)
         samples = [avail[round(k * (len(avail) - 1) / max(1, n - 1))] for k in range(min(n, len(avail)))]
-        samples = sorted(set(samples))
+        return sorted(set(samples))
+
+    def _who(self, e):
+        return f"matte {e['matte'] + 1} ({e['pattern']})", f"inputs.mattes[{e['matte']}].offset", \
+            "matte"
+
+    def analyse(self, ctx, frames):
+        p = ctx.params
+        samples = self._samples(ctx, frames)
         out = []
         for idx, m in enumerate(ctx.inputs.mattes):
             mseq = m.sequence()
@@ -154,7 +167,7 @@ class MatteOffset(AnalysisCheck):
         sign = lambda x: f"{x:+d}"
         for c in candidates:
             e = c.evidence[0]
-            who = f"matte {e['matte'] + 1} ({e['pattern']})"
+            who, key, kind = self._who(e)
             cfg, got = e["configured"], e["measured"]
             kw = dict(frame_start=c.frame_start, frame_end=c.frame_end, stream=0, candidate=c,
                       evidence=c.evidence)
@@ -162,9 +175,9 @@ class MatteOffset(AnalysisCheck):
                 out.append(ctx.finding(f"{who}: frame offset not measurable: {e['reason']}",
                                        Severity.INFO, **kw))
             elif cfg is None:
-                note = "" if got == 0 else f"; pairing uses 0: set inputs.mattes[{e['matte']}].offset: {got}"
+                note = "" if got == 0 else f"; pairing uses 0: set {key}: {got}"
                 out.append(ctx.finding(
-                    f"{who}: frame offset measured {sign(got)} (render frame = matte frame "
+                    f"{who}: frame offset measured {sign(got)} (render frame = {kind} frame "
                     f"{sign(got)}; margin {e['margin']:.2f}){note}", Severity.INFO, **kw))
             elif got == cfg:
                 out.append(ctx.finding(f"{who}: configured frame offset {sign(cfg)} confirmed by "
@@ -173,7 +186,125 @@ class MatteOffset(AnalysisCheck):
                 sev = ctx.params.get("mismatch_severity")
                 out.append(ctx.finding(
                     f"{who}: configured frame offset {sign(cfg)} but the pictures show {sign(got)} "
-                    f"(edge match {e['scores'][str(got)]:.3f} vs {e['scores'][str(cfg)]:.3f}); "
-                    f"comp checks pair with the configured offset",
+                    f"({'misfit' if kind == 'source' else 'edge match'} {e['scores'][str(got)]:.3f} "
+                    f"vs {e['scores'][str(cfg)]:.3f}); "
+                    f"{'comp checks pair' if kind == 'matte' else 'source.colour pairs'} with "
+                    f"the configured offset",
                     Severity.parse(sev) if sev else None, **kw))
         return out
+
+
+PLATE_QUANTILE = 25      # percentile of the per-tile misfit (the best-matching quarter of tiles)
+
+
+def measure_plate(frames, final_numbers, plate, seq, read_ll, samples, search, width, min_margin):
+    """measure() for a source plate (D41): per candidate offset the 25th percentile over tiles
+    of the plate's misfit to the render (1 - R^2 of a per-tile log-luminance fit, source/colour
+    .tile_misfit: exposure- and colour-change-invariant inside a tile); per offset the mean over
+    the frames; the LOWEST wins when it is below the runner-up by `min_margin` (relative to the
+    runner-up). A split screen measures too: the plate's part of the frame decides the
+    quantile. Same result keys as measure(); `scores` are misfits (lower = better)."""
+    import numpy as np
+    from .source.colour import log_luma, tile_misfit
+    centre = plate.offset or 0
+    cands = list(range(centre - search, centre + search + 1))
+    cache = {}
+
+    def ll(num):
+        if num not in cache:
+            cache[num] = None if num not in seq.names else read_ll(num - seq.first)
+        return cache[num]
+    per = {d: [] for d in cands}
+    used = []
+    for i in samples:
+        try:
+            g = log_luma(frames.read(i, width=width)[..., :3])
+        except FrameMissing:
+            continue
+        r = final_numbers(i)
+        es = {d: ll(r - d) for d in cands}
+        if any(e is None or e.shape != g.shape for e in es.values()):
+            continue
+        used.append(r)
+        for d, e in es.items():
+            per[d].append(float(np.percentile(tile_misfit(g, e)[0], PLATE_QUANTILE)))
+    out = {"centre": centre, "search": search, "frames": used, "scores": {}, "measured": None,
+           "score": "misfit (lower = better)"}
+    if not used:
+        out["reason"] = ("no render frame with a plate frame for every candidate offset (or the "
+                         "plate's raster differs from the render's)")
+        return out
+    scores = {d: float(np.mean(v)) for d, v in per.items()}
+    out["scores"] = {str(d): round(v, 5) for d, v in scores.items()}
+    order = sorted(scores, key=scores.get)
+    best, second = order[0], order[1]
+    margin = (scores[second] - scores[best]) / max(scores[second], 1e-9)
+    out.update(best=best, runner_up=second, margin=round(margin, 4))
+    if margin < min_margin:
+        out["reason"] = (f"no clear best offset (margin {margin:.3f} < {min_margin}): the plate "
+                         f"barely changes over the frames sampled")
+    elif best in (cands[0], cands[-1]):
+        out["reason"] = f"best offset {best:+d} lies on the edge of the search range"
+    else:
+        out["measured"] = best
+    return out
+
+
+@register
+class SourceOffset(MatteOffset):
+    """`inputs.source_offset` (D41): the offset of each source plate (`inputs.sources[N].offset`)
+    measured like the mattes', with a plate score (measure_plate: per-tile log-luminance misfit,
+    the plate decoded to linear light from its declared colour space). A split screen still
+    measures (the plate's part of the frame decides); a plate without motion over +-search
+    frames cannot be measured (INFO)."""
+    id = "inputs.source_offset"
+    requires_modules = ("numpy",)
+    requires_inputs = ("sources",)
+    # plates are RGB and usually full size (a 4K EXR read is ~0.3 s; each sample reads up to
+    # 2 x search + 1 plate frames): fewer samples than for mattes
+    frames_default = {"high": 4, "fast": 2}
+
+    def taps(self, ctx):
+        out = super().taps(ctx)
+        for s in ctx.inputs.sources:          # unknown colour space name = configuration error
+            _space(ctx, s)
+        return out
+
+    def analyse(self, ctx, frames):
+        p = ctx.params
+        width = p.get("width", DEFAULTS["width"])
+        out = []
+        samples = self._samples(ctx, frames)
+        for idx, s in enumerate(ctx.inputs.sources):
+            sseq = s.sequence()
+            ssrc = s.frames()
+            space = _space(ctx, s)
+            first = ctx.media.sequence.first if ctx.media.kind == "sequence" else sseq.first
+
+            def read_ll(k, ssrc=ssrc, space=space):
+                from .source.colour import log_luma, to_linear
+                return log_luma(to_linear(ssrc.read(k, width=width)[..., :3], space))
+            res = measure_plate(frames, lambda i, f=first: f + i, s, sseq, read_ll, samples,
+                                p.get("search", DEFAULTS["search"]), width,
+                                p.get("min_margin", DEFAULTS["min_margin"]))
+            res.update(source=idx, file=s.name, configured=s.offset)
+            lo, hi = (min(samples), max(samples)) if samples else (0, 0)
+            out.append(Candidate(self.id, 0, lo, hi, float(res.get("margin") or 0.0),
+                                 [{"kind": "source_offset", **res}]))
+        return out
+
+    def _who(self, e):
+        return f"source {e['source'] + 1} ({e['file']})", f"inputs.sources[{e['source']}].offset", \
+            "source"
+
+
+def _space(ctx, s):
+    """The source's declared colour space (D41; default = the render's working space)."""
+    from ..config import ConfigError
+    from .offline import colourspace as cs
+    from .offline.check import final_space_name
+    name = s.colour or final_space_name(ctx)[0]
+    try:
+        return cs.parse(name)
+    except cs.ColourSpaceError as e:
+        raise ConfigError(f"inputs.sources: {e}") from None

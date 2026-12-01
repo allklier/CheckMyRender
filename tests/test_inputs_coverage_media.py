@@ -73,3 +73,24 @@ def test_coverage_lines(job):
     assert all(f["frame_start"] == 1 and f["frame_end"] == 12 for f in fs)    # program range
     assert fs[0]["evidence"][0] == {"kind": "coverage", "input": "matte", "pattern": "m.######.exr",
                                     "offset": 1, "picture": 12, "paired": 6}
+
+
+def test_coverage_lines_for_source_plates(job):
+    """D41: one INFO line per source plate (paired by number - offset, like mattes), between the
+    matte lines and the offline line."""
+    write_seq(job / "plates", prefix="pl.", numbers=range(1001, 1009))     # 1001-1008
+    (job / "job_src.yaml").write_text(yaml.safe_dump({
+        "job_version": 1, "spec": "s.yaml", "profile": "p.yaml", "output": "rep_src", "inputs": {
+            "mattes": [{"folder": "full", "pattern": "f.######.exr", "offset": 1}],
+            "sources": [{"file": "plates/pl.####.exr"}, {"file": "plates", "offset": 2}],
+            "offline": {"file": "ref/sh_ref####.jpg", "offset": 2}}}))
+    rc = main(["check", "--job", str(job / "job_src.yaml"), str(job / "final")])
+    rep = json.loads((job / "rep_src" / "cmr_report_latest.json").read_text())
+    msgs = [f["message"] for f in rep["files"][0]["findings"] if f["check_id"] == "inputs.coverage"]
+    assert rc == 0 and len(msgs) == 4
+    assert msgs[1] == ("source pl.####.exr: frames 1001-1008 of 1001-1012 (offset not given: 0); "
+                       "1009-1012 without a source frame")
+    assert msgs[2] == ("source pl.####.exr: frames 1003-1010 of 1001-1012 (offset +2); 1001-1002, "
+                       "1011-1012 without a source frame")
+    assert msgs[3].startswith("offline:")
+    assert rep["inputs"]["given"]["sources"][1]["offset"] == 2

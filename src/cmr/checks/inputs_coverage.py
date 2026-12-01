@@ -1,5 +1,5 @@
 """`inputs.coverage` (D38 addendum, user decision 2026-11-30): which render PICTURE frames have a
-paired frame in each job input (every matte, the offline), after the input's frame offset.
+paired frame in each job input (every matte, every source plate, the offline), after the input's frame offset.
 
 One INFO finding per input and run (not per check: every check that uses an input shares
 this line), e.g.
@@ -11,7 +11,7 @@ Never WARN/FAIL for partial coverage (mattes legitimately cover part of a shot; 
 is timing.frame_count's job); frames without a pair are always named as compact ranges.
 Picture frames = the program range of the head/tail layout (D7), as render frame numbers (an
 EXR sequence's numbers; a movie's file frame indices). Pairing as the checks pair: mattes by
-`MatteInput.pair` (number - offset); the offline by number - offset (offline.colour itself
+`MatteInput.pair` (number - offset), sources (D41) the same way; the offline by number - offset (offline.colour itself
 places shots by picture; the line states what the configured offset covers). Core check: no
 analysis tier needed (sequence scans, ffprobe for a movie offline)."""
 from __future__ import annotations
@@ -57,8 +57,9 @@ class InputsCoverage(Check):
 
     def evaluate(self, ctx, candidates):
         inputs = ctx.inputs
-        if inputs is None or not (inputs.has("mattes") or inputs.has("offline")):
-            raise Skip("no job inputs (mattes, offline) to cover")
+        if inputs is None or not (inputs.has("mattes") or inputs.has("offline")
+                                  or inputs.has("sources")):
+            raise Skip("no job inputs (mattes, offline, sources) to cover")
         tl = ctx.timeline
         a = tl.program_start or 0
         b = tl.program_end if tl.program_end is not None else (tl.file_frames or 0) - 1
@@ -73,6 +74,13 @@ class InputsCoverage(Check):
             msg = describe(f"matte {m.pattern}", picture, paired, m.offset, "without a matte frame")
             out.append(self._f(ctx, msg, a, b, {"input": "matte", "pattern": m.pattern,
                                                 "offset": m.offset, "picture": len(picture),
+                                                "paired": len(paired)}))
+        for s in inputs.sources:          # D41: source plates, paired like mattes
+            sseq = s.sequence()
+            paired = [base + i for i in idx if s.pair(ctx.media, i, sseq) is not None]
+            msg = describe(f"source {s.name}", picture, paired, s.offset, "without a source frame")
+            out.append(self._f(ctx, msg, a, b, {"input": "source", "file": s.name,
+                                                "offset": s.offset, "picture": len(picture),
                                                 "paired": len(paired)}))
         off = inputs.offline
         if off:

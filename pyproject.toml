@@ -18,7 +18,7 @@ cmr = "cmr.cli:main"
 # Explicit package list (find cannot add the profiles mapping); tests/unit/test_packaging.py
 # fails when a new package under src/cmr is missing here.
 package-dir = {"" = "src", "cmr.profiles" = "profiles"}
-packages = ["cmr", "cmr.checks", "cmr.checks.blanking", "cmr.checks.comp", "cmr.checks.offline", "cmr.checks.slate",
+packages = ["cmr", "cmr.checks", "cmr.checks.blanking", "cmr.checks.comp", "cmr.checks.offline", "cmr.checks.slate", "cmr.checks.source",
             "cmr.report", "cmr.profiles"]
 
 [tool.setuptools.package-data]
