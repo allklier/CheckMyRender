@@ -92,8 +92,9 @@ class FingerprintError(RuntimeError):
 
 def media_kind(check_id: str) -> str | None:
     """video / audio (perceptual fingerprints) or slate (exact OCR text, D27), else None.
-    `comp.*` (D37 comp edge detectors) are picture checks: video."""
-    if check_id.startswith("comp."):
+    `comp.*` (D37 comp edge detectors) and `inputs.matte_stability` (D43, matte flicker: bbox
+    in the matte's raster) are picture checks: video."""
+    if check_id.startswith("comp.") or check_id == "inputs.matte_stability":
         return "video"
     for kind in ("video", "audio", "slate"):
         if check_id.startswith(kind + "."):
@@ -553,7 +554,7 @@ def _check_region(w: dict, key: str) -> str | None:
     if key not in w:
         return "raster needs a region" if "raster" in w and key == "region" else None
     if media_kind(str(w["check_id"])) != "video":
-        return f"{key} applies to picture checks (video.*, comp.*) only"
+        return f"{key} applies to picture checks (video.*, comp.*, inputs.matte_stability) only"
     if _box(w[key]) is None:
         return f"{key} {w[key]!r} must be [x, y, w, h] integers, x, y >= 0, w, h >= 1"
     if "raster" in w and _raster(w["raster"]) is None:

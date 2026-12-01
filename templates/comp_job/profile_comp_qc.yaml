@@ -33,6 +33,8 @@ checks:
   inputs.coverage: {}
   # Comp edges (D37) and the matte frame offset (D38); mattes from inputs.mattes.
   inputs.matte_offset: {severity: warn}
+  # Matte flicker over time (D43): global / local / soft (semi-transparent) / pumping, per matte
+  inputs.matte_stability: {severity: warn}
   comp.dark_fringe: {severity: warn}
   comp.bright_fringe: {severity: warn}
   comp.spill: {severity: warn}
