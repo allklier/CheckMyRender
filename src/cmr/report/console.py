@@ -71,8 +71,9 @@ def render(report: dict, verbose: bool = False) -> str:
                      f"from {inp['folder']}, pattern {inp['pattern']!r}")
         for n in inp["notices"]:
             lines.append(f"  {'NOTICE':7} {n['severity']} {n['file']}: {n['message']}")
-    if s.get("job_id"):
-        lines.append(f"JOB {s['job_id']}")
+    if s.get("job_id") or s.get("shot"):
+        lines.append(" ".join(([f"JOB {s['job_id']}"] if s.get("job_id") else [])
+                              + ([f"SHOT {s['shot']}"] if s.get("shot") else [])))
     lines.append(f"RESULT {s['worst']} (exit {s['exit_code']}): {counts}{sup}")
     wv = report.get("waivers")
     if wv:
