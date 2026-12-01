@@ -9,6 +9,13 @@ at the frame's fraction of the way (linear motion over the run assumed). A pixel
 lies above BOTH warped anchors or below BOTH (signed distance to the nearer one, `both_sides`); a
 run flickers when all its frames deviate in the same direction (the smallest deviation counts).
 A monotone change (an element entering or leaving, a fade) lies between its anchors and gives 0.
+The references also include the anchors UNMOVED (a held frame, stuttering motion, is not
+flicker). Trust is lowered where the flow is unreliable: the warped anchors disagree or the
+flow does not reproduce one anchor from the other (`consistency`), content comes from outside
+the frame (half a tile at the frame edge is not judged), and areas near fast motion or frames in
+turmoil (`motion_frac`, `motion_reach`, `frame_motion_frac`; motion from the anchor flow, which
+does not use the frame under test). Frames are compared on a 1 px pre-blurred copy (bilinear
+warps blur fine hair detail).
 
 Kinds (one frame/run analysis, four outputs):
   global  - the matte's median opacity ratio against each warped anchor (whole-matte or
@@ -153,7 +160,12 @@ def global_ratio(a, wp, wn, unc, cfg: FlickerCfg):
     anchors > `support`, uncertainty < 0.05). Nones when that area is too small."""
     sup = (np.minimum(wp, wn) > cfg.support) & (unc < 0.05)
     if int(sup.sum()) < max(cfg.min_support_px, cfg.global_min_tiles * (cfg.tile / cfg.scale) ** 2):
-        return None, None, None
+        # too small for a global verdict; the ratios still serve the soft level matching (a
+        # faint element early in a fade) when there are some pixels
+        sup = (np.minimum(wp, wn) > 0.02) & (unc < 0.05)
+        if int(sup.sum()) < cfg.min_support_px:
+            return None, None, None
+        return None, float(np.median(a[sup] / wp[sup])), float(np.median(a[sup] / wn[sup]))
     rp = float(np.median(a[sup] / wp[sup]))
     rn = float(np.median(a[sup] / wn[sup]))
     gp, gn = rp - 1.0, rn - 1.0
@@ -165,7 +177,8 @@ def level_ratio(x, y, cfg: FlickerCfg) -> float:
     """Median x / y over pixels where both are > `support` (1.0 when there are too few): the
     global opacity ratio between two aligned mattes, divided out before they are compared (so a
     fade is not read as a flow failure)."""
-    m = (x > cfg.support) & (y > cfg.support)
+    lo = min(cfg.support, 0.5 * _peak(x), 0.5 * _peak(y))      # faint mattes (early in a fade)
+    m = (x > lo) & (y > lo)
     if int(m.sum()) < cfg.min_support_px:
         return 1.0
     return float(np.median(x[m] / y[m]))
