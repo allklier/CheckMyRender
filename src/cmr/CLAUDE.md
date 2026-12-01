@@ -243,6 +243,54 @@ class DarkFringe(AnalysisCheck):
 - Caution for tests/tools: a user site-packages (e.g. numpy in ~/.local) leaks into a conda
   python; run env pythons with PYTHONNOUSERSITE=1 (the launcher uses `-I`).
 
+### Concurrent analysis checks, frame store, fast box shrink (2026-12-01)
+Results are IDENTICAL to running the checks one after the other (report JSON compared field by
+field on the 4K perf set, fast and high, against the pre-change code 558258b).
+- **Concurrency** (`engine.run_file`): checks with a `concurrency` key (AnalysisCheck: the
+  class attribute `concurrency_group`, default the check id; `offline.colour/content/matte`
+  share group `offline` because they share `pipeline.prepare()` / matte caches at module level)
+  run in a ThreadPoolExecutor, one task per group (the group's checks in profile order); all
+  other checks run in the main thread meanwhile. `engine.analysis_workers(budget, groups)` =
+  min(groups, thread budget) (budget = filter threads: engine default min(8, cpus/2), 2 in
+  background, the --jobs share, or --filter-threads); env `CMR_ANALYSIS_WORKERS=N` overrides
+  (1 = sequential, for diagnosis). Findings are collected in profile order after all tasks
+  end, so ordering never depends on which check finished first; `run_one` keeps the old body
+  (Skip / ConfigError / crash -> that check's SKIPPED / ERROR finding; per-check log lines
+  unchanged, from the worker thread). numpy, OpenCV and OpenImageIO release the GIL (measured:
+  8 threads give 3-5x on EXR decode and the box shrink).
+- **Library threads pinned** (`analysis.pin_threads`, in the main thread when the store opens
+  and at the start of every worker task): torch 1 thread, OpenCV = budget. Found while proving
+  identity: `torch.set_num_threads(1)` (offline.*, source.colour alignment) also sets numpy's
+  MKL BLAS threads, and np.linalg.lstsq gives different low bits with 1 vs 12 MKL threads
+  (verified with a probe), so before this change source.colour's numbers depended on whether
+  offline.colour had run before it (alphabetical order). OpenMP/MKL thread counts are PER
+  CALLING THREAD: pinning only in the main thread did not help (verified).
+- **Frame store** (`analysis.FrameStore`, `frame_store(threads)` context manager; active one in
+  `analysis._STORE[0]` during the analysis phase of one file, so ExrFrames from `open_frames`
+  and from job inputs (`MatteInput/SourceInput.frames()`) share it without a ctx): EXR reads at
+  REDUCED width (width < native) are kept by key (path, channels, width), LRU bounded by
+  `STORE_BYTES` (1 GiB; entries > budget/4 not kept); full-size reads (width None/native, e.g.
+  image.nonfinite) bypass it. A frame being decoded is decoded once (others wait on its Future);
+  get() always returns a COPY (a check changing its array in place cannot change another
+  check's input). Read-ahead: an ExrFrames read that continues the previous one of the same
+  (channels, width) by a step of 1..8 (either direction) prefetches the next `2 x threads`
+  frames on the store's pool (`threads` = budget); a failing read-ahead is dropped silently
+  (the real read raises as before). The log line `frame store: {miss, wait, hit, prefetch,
+  evicted}, peak N MB` closes each file. MovieFrames (offline movie, movie renders) unchanged.
+- **Box shrink** (`analysis._shrink`): `_box_sum` reproduces `np.add.reduceat` BIT FOR BIT
+  (numpy 2.5.5: reduceat = a0 + pairwise(a1..a(n-1)), numpy's pairwise sum with 8 accumulators
+  for 8 <= n <= 128, split above) with whole-plane vector adds: 10-25x faster at 4K
+  (0.33 s -> 0.014-0.10 s per RGB frame; it was 3x the EXR decode). Only exception: the SIGN of
+  a NaN produced inside a cell from +Inf + -Inf. The old definition stays as
+  `_shrink_reduceat`; `tests/unit/test_analysis_cache.py` compares both (cell sizes 1..300,
+  1-4 channels, NaN/Inf), so a numpy change that alters reduceat's order is caught.
+- Measured (16-CPU dev box, cpu-mode fast: OMP/MKL 12 threads; `tests/perf/make_perf_set.py`
+  4096x2304 half EXR, 151 frames + slate, offline 135 JPG, 1 matte, 2 plates; page-cached local
+  disk, so I/O latency of a network mount is NOT in these numbers): fast 128 -> 40 s, high
+  258 -> 138 s; per check and the remaining critical path (inputs.matte_stability: its own
+  flow/flicker compute, ~28 s fast / ~130 s high, single-threaded) in the root report of the
+  perf branch. Memory: peak RSS unchanged (~4.8 GB, the ffmpeg main pass child).
+
 ## Job `inputs:` (D38; report schema 1.6) - `inputs.py`, `config.job_inputs`
 - `inputs: {edit: PATH, offline: {file, edit, colour}, mattes: [{folder, pattern, channel}]}`
   (JOB_SCHEMA, additionalProperties false at every level; `offline.file`, matte `folder` and

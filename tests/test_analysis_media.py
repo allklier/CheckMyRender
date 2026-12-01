@@ -222,3 +222,57 @@ def test_matte_input_reaches_check_and_report(tmp_path, fake_checks):
                    3: pytest.approx(0.1004)}
     assert rep["inputs"]["used"] == {"mattes": ["test.uses_matte"]}
     assert rep["inputs"]["given"]["mattes"][0]["pattern"] == "m.####.exr"
+
+
+@needs_exr
+@pytest.mark.smoke
+def test_concurrent_analysis_checks_keep_profile_order_and_errors(tmp_path, fake_checks,
+                                                                   monkeypatch):
+    """Analysis checks run in threads: findings come out in profile order whichever check ends
+    first; a check that raises is that check's ERROR only; CMR_ANALYSIS_WORKERS=1 (one after
+    the other) gives the same report."""
+    import time as _t
+    import numpy as np
+    d = tmp_path / "seq"
+    d.mkdir()
+    for n in range(1001, 1007):
+        write_exr(d / f"c.{n:04d}.exr", np.full((8, 16, 3), n - 1000, np.float32))
+    threads = {}
+
+    def make(cid, delay, fail=False, group=None):
+        class C(AnalysisCheck):
+            id = cid
+            concurrency_group = group
+
+            def analyse(self, ctx, frames):
+                threads[cid] = __import__("threading").get_ident()
+                _t.sleep(delay)
+                if fail:
+                    raise ValueError("planted")
+                means = [float(a.mean()) for _i, a in frames.iter(width=8)]
+                return [Candidate(self.id, 0, 0, 0, sum(means))]
+
+            def evaluate(self, ctx, cands):
+                return [ctx.finding(f"sum {c.score}", Severity.INFO, frame_start=0, frame_end=0)
+                        for c in cands]
+        C.__name__ = cid.replace(".", "_")
+        return fake_checks(C)
+    make("test.a_slow", 0.3)
+    make("test.b_fail", 0.0, fail=True)
+    make("test.c_fast", 0.0)
+    make("test.d_grouped", 0.1, group="g")
+    make("test.e_grouped", 0.0, group="g")
+    checks = {c: {} for c in ("test.a_slow", "test.b_fail", "test.c_fast", "test.d_grouped",
+                              "test.e_grouped", "image.nonfinite")}
+    rc, rep = run(tmp_path, d, checks)
+    got = [(f["check_id"], f["severity"], f["message"]) for f in rep["files"][0]["findings"]]
+    assert got[0] == ("image.nonfinite", "PASS", "ok")
+    assert got[1:] == [("test.a_slow", "INFO", "sum 21.0"),
+                       ("test.b_fail", "ERROR", "check crashed: ValueError: planted"),
+                       ("test.c_fast", "INFO", "sum 21.0"), ("test.d_grouped", "INFO", "sum 21.0"),
+                       ("test.e_grouped", "INFO", "sum 21.0")]
+    assert threads["test.d_grouped"] == threads["test.e_grouped"]       # one group, one thread
+    assert len(set(threads.values())) >= 2
+    monkeypatch.setenv("CMR_ANALYSIS_WORKERS", "1")
+    rc1, rep1 = run(tmp_path, d, checks)
+    assert rc1 == rc and rep1 == rep

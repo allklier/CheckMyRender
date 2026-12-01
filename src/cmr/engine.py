@@ -36,6 +36,7 @@ Verified on ffmpeg 6.1.1 (dev machine):
 """
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import importlib
 import math
@@ -48,6 +49,7 @@ import tempfile
 import time
 import traceback
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from fractions import Fraction
 from pathlib import Path
@@ -363,6 +365,16 @@ def default_filter_threads() -> int:
     return max(1, min(8, (os.cpu_count() or 2) // 2))
 
 
+def analysis_workers(budget: int, groups: int) -> int:
+    """Threads for the analysis checks of one file: one per concurrency group, at most the
+    run's thread budget (filter threads: mode, --jobs share, --filter-threads); env
+    CMR_ANALYSIS_WORKERS overrides (1 = one after the other, as before; for diagnosis)."""
+    env = os.environ.get("CMR_ANALYSIS_WORKERS", "").strip()
+    if env.isdigit() and int(env) >= 1:
+        return min(int(env), max(1, groups))
+    return max(1, min(budget, groups))
+
+
 def _merge_prints(parsed: list[list[tuple]]) -> list[tuple]:
     """Merge several key-filtered prints of one tap by pts (file order kept)."""
     if len(parsed) == 1:
@@ -659,12 +671,12 @@ def run_file(path: Path, spec: dict, profile: dict, ffmpeg_bin="ffmpeg", ffprobe
         for v in media.video:
             tbs[v["index"]] = [1 / timeline.fps]
     used: dict[str, list[str]] = {}
-    for check, ctx in contexts:
-        ctx.passinfo = passinfo
+
+    def run_one(check, ctx) -> list[Finding]:
+        """detect + verify + evaluate of one check -> its findings (never raises)."""
         clog = log.get("check." + ctx.check_id)
         if ctx.check_id in tap_errors:
-            findings.append(ctx.finding(tap_errors[ctx.check_id], Severity.ERROR))
-            continue
+            return [ctx.finding(tap_errors[ctx.check_id], Severity.ERROR)]
         t0 = t1 = t2 = time.monotonic()
         cands = []
         clog.debug("start (quality %s, severity %s)", ctx.quality, ctx.severity.name)
@@ -702,11 +714,6 @@ def run_file(path: Path, spec: dict, profile: dict, ffmpeg_bin="ffmpeg", ffprobe
             out = [ctx.finding(f"check crashed: {tb}", Severity.ERROR)]
         for f in out:
             f.quality = ctx.quality
-        findings.extend(out)
-        in_used = tuple(dict.fromkeys(check.requires_inputs + tuple(ctx.used_inputs)))
-        if in_used and not all(f.severity in (Severity.SKIPPED, Severity.ERROR) for f in out):
-            for name in in_used:
-                used.setdefault(name, []).append(ctx.check_id)
         t3 = time.monotonic()
         clog.info("done in %.3f s (records %.3f, detect %.3f, evaluate %.3f): %d candidate(s), "
                   "findings %s", t3 - t0, t1 - t0, t2 - t1, t3 - t2, len(cands or []),
@@ -718,6 +725,54 @@ def run_file(path: Path, spec: dict, profile: dict, ffmpeg_bin="ffmpeg", ffprobe
                                f.frame_start, f.frame_end, f.stream,
                                (f.evidence or [{}])[0].get("kind") if f.evidence else None,
                                log.redact_quoted(f.message))
+        return out
+
+    # analysis checks (D39) run concurrently in threads, one task per concurrency group (checks
+    # of one group in profile order), sharing one frame store; every other check runs here in
+    # profile order meanwhile. Findings are collected in profile order: the result does not
+    # depend on which check finished first (src/cmr/CLAUDE.md "Concurrent analysis checks").
+    for _check, ctx in contexts:
+        ctx.passinfo = passinfo
+    groups: dict[str, list[int]] = {}
+    for k, (check, ctx) in enumerate(contexts):
+        g = getattr(check, "concurrency", None)
+        if g and ctx.check_id not in tap_errors and ctx.check_id not in tap_skips:
+            groups.setdefault(g, []).append(k)
+    budget = filter_threads or default_filter_threads()
+    workers = analysis_workers(budget, len(groups))
+    outs: list = [None] * len(contexts)
+    if groups:
+        from .analysis import frame_store, pin_threads
+        store = frame_store(budget)
+    else:
+        store = contextlib.nullcontext()
+
+    def run_group(ks):
+        pin_threads(budget)       # OpenMP/MKL thread counts are per calling thread
+        return [(k, run_one(*contexts[k])) for k in ks]
+    with store:
+        pool = ThreadPoolExecutor(workers, thread_name_prefix="cmr-check") if workers > 1 else None
+        if pool:
+            LOG.info("analysis checks: %d group(s) on %d thread(s): %s", len(groups), workers,
+                     {g: [contexts[k][1].check_id for k in ks] for g, ks in groups.items()})
+        try:
+            futs = [pool.submit(run_group, ks) for ks in groups.values()] if pool else []
+            grouped = {k for ks in groups.values() for k in ks} if pool else set()
+            for k, (check, ctx) in enumerate(contexts):
+                if k not in grouped:
+                    outs[k] = run_one(check, ctx)
+            for f in futs:
+                for k, out in f.result():
+                    outs[k] = out
+        finally:
+            if pool:
+                pool.shutdown(wait=True, cancel_futures=True)
+    for (check, ctx), out in zip(contexts, outs):
+        findings.extend(out)
+        in_used = tuple(dict.fromkeys(check.requires_inputs + tuple(ctx.used_inputs)))
+        if in_used and not all(f.severity in (Severity.SKIPPED, Severity.ERROR) for f in out):
+            for name in in_used:
+                used.setdefault(name, []).append(ctx.check_id)
 
     for f in findings:
         if f.frame_start is not None:
