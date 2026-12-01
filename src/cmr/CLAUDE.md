@@ -335,6 +335,83 @@ class DarkFringe(AnalysisCheck):
 - `cmr doctor` also prints `log: PATH` and `job.yaml in the current folder: none | PATH (job
   ID) | PATH - INVALID: ...` (informational, never a doctor failure).
 
+## Shot list: one job file per production (built 2026-12-01) - `shots.py`, `jobinit.py`, `config.load_job_full`
+- Job file key `shots: FILE.csv` (JOB_SCHEMA; relative to the job file, `~` allowed). With it the
+  job file is the PRODUCTION's: every string may use `{shot}` (the shot name) and
+  `{shot.COLUMN}` (a cell; normalised header name; blank cell or unknown column = ConfigError);
+  values of keys ending in `_regex` get the value `re.escape`d. Token regex `shots.TOKEN`
+  = `\{shot(?:\.([A-Za-z0-9_]+))?\}`, so `{file.shot}`, `{job.x}`, `\d{3}` are untouched. A job
+  file WITHOUT `shots:` that uses a token = ConfigError; `--shot` on it = ConfigError.
+- CSV (`shots.load`): `csv.reader`, utf-8-sig, headers through `deliverables.norm_header`, NFC
+  cells, blank lines skipped; error text `shot list PATH row N ...` (N = CSV line, header = 1).
+  Columns `shots.COLUMNS` = shot (required, `SHOT_NAME` `^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$`, it
+  goes into paths), frames (required COLUMN; int >= 1), handles (`H/T` or `N`; `head` = H),
+  type (plain|split_screen|comp), matte_offset, offline_offset (ints, may be negative), base
+  (base plate: digits = 1-based position in `inputs.sources`, else a substring that must occur
+  in exactly ONE source file NAME after substitution; the entry is MOVED TO THE FRONT, since the
+  first source is the base plate; TODO at merge with the base-plate-rule branch: set its
+  optional `role: base` instead and drop the reorder), skip
+  (yes/y/x/true/1/skip vs blank/no/n/false/0), notes (ignored); user columns `x_*` (ignored,
+  usable as tokens). Unknown/duplicate/missing columns, a header-less column, extra cells, a
+  duplicate shot = ConfigError. Blank cell = not set.
+- Mapping (`shots.apply` after substitution, then the job dict is validated against JOB_SCHEMA
+  again): handles -> `job.handles`, type -> `job.shot_type`, matte_offset -> `offset` of EVERY
+  `inputs.mattes` entry, offline_offset -> `inputs.offline.offset`, base -> source order (no
+  sources = ConfigError; index out of range / 0 or >1 name matches = ConfigError); else the head handle becomes
+  `inputs.offline.offset` when the job file sets none. A SET cell OVERRIDES the job file (the job
+  file holds production defaults); an offset column without that input = ConfigError. frames ->
+  spec `timing.program_duration_frames` in `build_spec` (`config.apply_shot_frames`): blank +
+  spec without the count = ConfigError ("required"); spec and shot list both set and different
+  = ConfigError (like spec vs job file). The comp_job template spec therefore leaves it out.
+- API: `config.load_job_full(path, shot) -> (job, sha, shots.Shot|None)` (`load_job` wraps it);
+  `job_settings(path, shot=None)` adds `shot` {name, row, csv, skip, frames} (None without a
+  list) and prefixes input errors with `shot NAME (CSV row N)`; `build_spec(..., shot=None)`;
+  `job_shots(path) -> (csv, [Shot], raw job dict) | None`. A list without a shot =
+  `shots.ShotRequired` (a ConfigError): "give --shot NAME, --shots A,B or --all-shots".
+- CLI: `cmr check --shot NAME | --shots A,B | --all-shots` (mutually exclusive). `cli.check_one`
+  is the old cmd_check (prints `shot: NAME (CSV row N)` to stderr, logs the shot redacted as
+  `name`, sets `a.result` {worst, exit, report}); `cli.check_batch` runs check_one per shot on a
+  copy of the Namespace (`=== SHOT name (k of n) ===` on stdout), continues after config errors
+  (`_LAST_ERROR` keeps the first line), prints `BATCH PATH: N shot(s)[, skipped (shot list
+  skip): ...]`, one `  SHOT name  WORST (exit N)  report: PATH | config error: ...` per shot and
+  `BATCH RESULT WORST (exit max)`; exit = max of the shots' exit codes. FILE arguments with a
+  batch = usage error. `--shots` runs the named rows even when marked skip. Report folders: the
+  job's `output` per shot; when it is shared (`-o DIR`, `output` without `{shot`, or `--report
+  json` without output) each shot gets `DIR/<shot>/` (same run id in every file name: one
+  process).
+- Report (additive within 1.6): `summary.shot` (only with a shot list); console `JOB id SHOT
+  name`. `cmr waive`: `--shot NAME`; without it, with a job file that has a list, the report's
+  `summary.shot` selects the waiver file (a different `--shot` = error); `--category` (no
+  report) needs `--shot`. `cmr profiles show --job J --shot NAME`.
+- Waivers per SHOT (template `waivers: waivers/{shot}.yaml`): per-finding waivers fingerprint a
+  picture, so one shared file would show other shots' waivers as stale / "content changed".
+  A production-wide category waiver goes into each shot's file (or point `waivers:` at one file
+  without `{shot}`, which is allowed).
+- `cmr shots list [SHOT...]` (`cli.cmd_shots`, read only): per row the cells (`frames MISSING`,
+  `SKIP`), then per path of the substituted job dict (`load_job_full`) input folder, offline
+  (sequence: `N frames A-B`), mattes, sources, output/waivers (exists / not yet), then what
+  `check` would load and pick (`job_settings` + `build_spec` + `pick_input`: `picks NAME
+  (version V of K)`); problems per shot; exit 3 when any shot has one.
+- `cmr doctor` with a shot-list job.yaml: validates the job file and the whole CSV and prints
+  the count (per-shot paths: `cmr shots list`).
+- `cmr job init SHOT_ROOT [--job-dir DIR (default .)] [--shot NAME (default basename)] [--depth
+  N (8)]` (`jobinit.run`): `os.walk` without following symlinked folders, dot entries skipped;
+  sequences = files `^(.*?)(\d+)(\.ext)$` with IMAGE_EXTS grouped per folder/prefix/suffix (first
+  EXR frame's header via `exr.read_header`), movies .mov/.mp4/.mxf/.m4v. Classification:
+  version folders = folder name `...v<digits>` holding exactly one EXR sequence, grouped by
+  parent; the render parent = the group whose folders contain the shot name, then the most
+  versions; offline = non-EXR sequences + movies, those under ref/offline/editorial/edit/cut
+  first, image sequences before movies; EXR with `matte` in the relative path = matte
+  candidates (channel hint A if present else R), `plate|source|src|scan` = source plates, rest
+  = other. Draft: absolute paths with the shot name replaced by `{shot}`, single-quoted;
+  `input:` and the first offline candidate active, mattes/sources COMMENTED (the user names
+  them), offsets and colour as `CHECK:` comments, EXR header attributes containing
+  chroma/colo/aces/gamut/space/transfer as comments; `inputs:` commented out when nothing is
+  active. shots.csv: `shot,frames,handles,type,notes` with frames EMPTY and the measured count
+  only in `notes` (user rule: the expected count never comes from the render). Refuses to
+  overwrite job.yaml/shots.csv; `protect.guard_output` on both targets. Tests:
+  `tests/unit/test_shot_list.py`, `tests/unit/test_job_init.py`, `tests/test_shot_list_media.py`.
+
 ## Job `input:` + spec `job.filename_regex` (report schema 1.5; 2026-10-27)
 - Job file `input: {folder (required), pattern (default "*"), pick (only `latest`)}`
   (`JOB_SCHEMA`, additionalProperties false; pattern must not contain `/`). `folder` resolves

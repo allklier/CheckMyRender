@@ -13,6 +13,12 @@ varies per shot lives in the shot list, a CSV the user edits in a spreadsheet:
   type            plain | split_screen | comp -> job.shot_type (blank = inferred, D42).
   matte_offset    integer -> `offset` of EVERY inputs.mattes entry of that shot.
   offline_offset  integer -> inputs.offline.offset.
+  base            which inputs.sources entry is this shot's BASE (background) plate: a number
+                  = its 1-based position in the job file's list, else a text that must occur in
+                  exactly ONE source's file name (e.g. E02). Blank = the job default (the
+                  first entry). Applied by moving that entry to the front of the list.
+                  TODO(base-plate rule, other branch): once inputs.sources has `role: base`,
+                  set role on it (and drop it from the others) instead of reordering.
   skip            yes/x/true/1 = left out of `--all-shots` (blank/no/false/0 = checked).
   notes           free text, ignored by cmr.
   x_<anything>    user columns, ignored by cmr, usable as {shot.x_<anything>}.
@@ -37,8 +43,8 @@ from .config import ConfigError
 from .deliverables import norm_header
 from .textnorm import nfc
 
-COLUMNS = ("shot", "frames", "handles", "type", "matte_offset", "offline_offset", "skip",
-           "notes")
+COLUMNS = ("shot", "frames", "handles", "type", "matte_offset", "offline_offset", "base",
+           "skip", "notes")
 REQUIRED = ("shot", "frames")
 USER_PREFIX = "x_"
 SHOT_TYPES = ("plain", "split_screen", "comp")
@@ -64,6 +70,7 @@ class Shot:
     type: str | None = None
     matte_offset: int | None = None
     offline_offset: int | None = None
+    base: str | None = None
     skip: bool = False
     cells: dict = field(default_factory=dict)   # normalised column -> stripped cell text
 
@@ -106,6 +113,8 @@ def _shot(cells: dict, line: int, path: str) -> Shot:
         for k in ("matte_offset", "offline_offset"):
             if cells.get(k):
                 setattr(s, k, _int(cells[k], k))
+        if cells.get("base"):
+            s.base = cells["base"]
         sk = cells.get("skip", "").lower()
         if sk and sk not in SKIP_YES | SKIP_NO:
             raise ValueError(f"skip {cells['skip']!r}: yes/x/true/1 to skip, blank/no/false/0 to check")
@@ -220,6 +229,23 @@ def apply(job: dict, shot: Shot) -> dict:
                               "inputs.mattes")
         for m in inp["mattes"]:
             m["offset"] = shot.matte_offset
+    if shot.base is not None:
+        src = inp.get("sources") or []
+        if not src:
+            raise ConfigError(f"{shot.where}: base is set but the job file has no inputs.sources")
+        if shot.base.isdigit():
+            k = int(shot.base) - 1
+            if not 0 <= k < len(src):
+                raise ConfigError(f"{shot.where}: base {shot.base}: the job file has "
+                                  f"{len(src)} source(s) (1..{len(src)})")
+        else:
+            hits = [i for i, x in enumerate(src) if shot.base in Path(x["file"]).name]
+            if len(hits) != 1:
+                raise ConfigError(f"{shot.where}: base {shot.base!r} matches {len(hits)} source "
+                                  f"file names ({', '.join(Path(x['file']).name for x in src)}); "
+                                  "it must match exactly one (or give its number)")
+            k = hits[0]
+        src.insert(0, src.pop(k))       # the base plate = the first entry (see module doc TODO)
     off = inp.get("offline")
     if shot.offline_offset is not None:
         if not off:

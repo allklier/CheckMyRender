@@ -744,6 +744,98 @@ job:
   `INPUT SHOT_v008/SHOT_v008.####.exr (version 8, highest of 2 version folders matching job.folder_regex) ...`;
   the JSON `input` block has `kind: sequence` and `sequence` (the picked folder's pattern).
 
+#### One job file per production: the shot list
+
+For a comp production with many shots, write ONE job file for the production and keep what
+differs per shot in a **shot list**, a CSV you edit in a spreadsheet. The job file names it
+and uses `{shot}` wherever the shot name goes:
+
+```
+shots: shots.csv                          # relative to the job file
+waivers: waivers/{shot}.yaml              # one waiver file per shot
+output: reports/{shot}                    # one report folder per shot
+job:
+  id: fictional_film                      # the production
+input:
+  folder: /path/to/shots/{shot}/render/FULL
+  pattern: "{shot}_v*"                    # quote a value that starts with {
+  kind: sequence
+  pick: latest
+inputs:
+  offline:
+    file: /path/to/shots/{shot}/ref/{shot}_ref####.jpg
+  mattes:
+    - {folder: "/path/to/shots/{shot}/precomp/mattes", pattern: "comp_matte_v01.######.exr", offset: 1}
+```
+
+```
+shot,frames,handles,type,matte_offset,offline_offset,base,skip,notes
+XYZ_010_020,151,8/8,comp,,,,,
+XYZ_010_030,96,8/8,split_screen,,,E02,,two plates; E02 is the background here
+XYZ_010_040,120,12/12,plain,0,,,,matte rendered with the slate frame
+XYZ_020_010,,8/8,,,,,x,waiting for the editorial count
+```
+
+| column | meaning |
+|---|---|
+| `shot` | required: the shot name (letters, digits, `_ - .`), the `{shot}` value |
+| `frames` | required column: the expected picture frames without the slate (spec `timing.program_duration_frames`). It catches aborted renders, so it must come from the production, never from the render. A blank cell is an error when that shot is checked |
+| `handles` | `8/8` (or `8`): the slate HANDLES value; its head number is also the offline offset when the job file sets none |
+| `type` | `plain`, `split_screen` or `comp` (what the render is relative to the offline); blank = inferred |
+| `matte_offset` | this shot's matte offset (every matte of the shot) |
+| `offline_offset` | this shot's offline offset |
+| `base` | this shot's base (background) plate among `inputs.sources`: its number in the job file's list (`2`), or a text found in exactly one plate's file name (`E02`); blank = the production default (the first source). cmr moves it to the front of the list |
+| `skip` | `x`/`yes`: left out of `--all-shots` |
+| `notes` | free text, ignored |
+| `x_...` | your own columns, ignored; usable in the job file as `{shot.x_...}` |
+
+- A cell that is filled in **overrides** the job file's value (the job file holds the
+  production's defaults); a blank cell leaves the job file's value. Header names are
+  forgiving (`Matte Offset` = `matte_offset`); any other column is an error (a typo would
+  otherwise be ignored), with the CSV row number.
+- With a shot list the spec does NOT set `program_duration_frames` (both set and different =
+  config error).
+- `{shot}` and `{shot.COLUMN}` work in every value of the job file (paths, `job:` values, slate
+  expectations); in `filename_regex`/`folder_regex` the name is inserted regex-escaped. Every
+  path must exist after the substitution (config error naming the shot). A job file without
+  `shots:` must not use `{shot}`.
+
+Running it, in the job folder (or with `--job`):
+
+```
+cmr shots list                 # every shot: its cells, resolved paths (frames found), the version `input:` picks, problems
+cmr check --shot XYZ_010_020   # one shot (report in reports/XYZ_010_020/)
+cmr check --shots XYZ_010_020,XYZ_010_030
+cmr check --all-shots          # every row not marked skip
+```
+
+`--all-shots` checks one shot after the other (each with its own report and the usual
+console output under a `=== SHOT name (k of n) ===` line), goes on after a shot's config
+error, and ends with a summary; the exit code is the worst of all shots:
+
+```
+BATCH job.yaml: 3 shot(s), skipped (shot list `skip`): XYZ_020_010
+  SHOT XYZ_010_020  PASS (exit 0)  report: reports/XYZ_010_020/cmr_report_...json
+  SHOT XYZ_010_030  FAIL (exit 2)  report: reports/XYZ_010_030/cmr_report_...json
+  SHOT XYZ_010_040  ERROR (exit 3)  config error: shot XYZ_010_040 (shots.csv row 4): job inputs: ...
+BATCH RESULT ERROR (exit 3)
+```
+
+When the report folder is the same for every shot (`-o DIR`, or an `output:` without
+`{shot}`), each shot's report goes into `DIR/<shot>/`. The report's `summary.shot` names the
+shot, and `cmr waive REPORT.json` uses it to find that shot's waiver file (`--shot NAME` for
+`cmr waive --category`, which has no report).
+
+**A first draft from a shot folder:** `cmr job init /path/to/shots/XYZ_010_020 --job-dir
+DIR` lists the shot folder (read only: names and EXR headers, never pixels) and writes
+`DIR/job.yaml` and `DIR/shots.csv` (never over existing files, never inside a protected
+root): the version folders and the newest one's frame range, offline candidates (image
+sequences or movies, `ref`/`offline` folders first), comp matte and source plate candidates
+(commented out: use only the ones you confirm, with their channel and offset), colour
+attributes of the EXR header as comments. The shot name in the found paths becomes `{shot}`.
+`frames` stays EMPTY in the shot list (the measured count is only in `notes`): fill it in
+from the production. Every line to confirm is marked `CHECK:`.
+
 A job without a slate only needs the first lines, e.g. `job_version`, `spec`, `profile`,
 `waivers`, `output`, `job: {id: ...}`. Examples: `templates/starter/job.yaml` (unedited
 demo; `templates/starter/job_no_slate.yaml` is a job without a slate), `templates/slate/job.yaml` (commented), `examples/spot_xr/`. See also
@@ -763,6 +855,7 @@ folder has (and says `INVALID` with the reason if it does not load).
 | `--filter-threads N` | ffmpeg filter threads (default: half the CPUs, at most 8). Overrides the mode's value |
 | `--waivers FILE` | apply a waiver file (section 12; default: the job file's) |
 | `--job`, `--job-dir`, `--no-job` | which job file (above) |
+| `--shot NAME`, `--shots A,B`, `--all-shots` | job file with a shot list: check one shot, these shots, or every shot not marked `skip` (above) |
 | `--deliverables CSV`, `--row VALUE` | slate checks: another CSV, or pick its row by hand (section 14) |
 
 Global options go BEFORE the sub-command: `cmr --ffmpeg /opt/ffmpeg/bin/ffmpeg --ffprobe
@@ -816,7 +909,9 @@ is recorded in the report (`summary.mode`).
 |---|---|
 | `cmr probe FILE` | prints what cmr sees in a file (codec, profile, pixel format, colour tags, audio streams, timecode) in the words a spec uses. Run it on a known-good render when writing a spec |
 | `cmr profiles list` | stock profiles |
-| `cmr profiles show PROFILE [--spec SPEC] [--job JOB]` | the merged profile; with `--spec`, filled in with the spec's values. The quickest way to see whether a spec/profile pair loads, and it reports a misspelt parameter |
+| `cmr profiles show PROFILE [--spec SPEC] [--job JOB [--shot NAME]]` | the merged profile; with `--spec`, filled in with the spec's values. The quickest way to see whether a spec/profile pair loads, and it reports a misspelt parameter |
+| `cmr shots list [SHOT...]` | job file with a shot list: every shot's cells, resolved paths and what `input:` picks; exit 3 when a shot has a problem (section 5, "the shot list") |
+| `cmr job init SHOT_FOLDER [--job-dir DIR] [--shot NAME]` | draft a production job file + shot list from one shot's folder (read only there) |
 | `cmr waive ...` | create waivers (section 12) |
 | `cmr doctor` | installation check (section 20) |
 | `cmr logs path\|tail\|collect` | diagnostic log (section 15) |
@@ -2246,9 +2341,11 @@ HANDLES, DATE, DESCRIPTION. New in templates:
   the window is the EXR `capDate` of the slate frame, else the frame file's date.
 
 A ready-to-copy job set for an EXR comp with a slate, an offline image sequence and comp
-mattes is `templates/comp_job/` (spec, job.yaml with `input:` for version folders and
-`inputs:` with offsets, profile, slate template). Every shot job sets the expected picture
-frame count (`timing.program_duration_frames`; the slate is excluded by the head layout).
+mattes is `templates/comp_job/` (spec, one job.yaml per production with `{shot}` paths,
+`input:` for version folders and `inputs:` with offsets, a `shots.csv`, profile, slate
+template; see "One job file per production: the shot list"). Every shot has its expected
+picture frame count (shots.csv `frames` = `timing.program_duration_frames`; the slate is
+excluded by the head layout).
 
 Verified on synthetic slates only (fictional values, 4096x2304 and 1920x1080): the clean
 slate passes, a wrong VERSION, FRAME RANGE, HANDLES, a FILE NAME of another shot and a date

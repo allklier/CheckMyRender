@@ -10,8 +10,12 @@
             the report folder (`output`, which also turns the JSON report on); options win.
             No FILE: the job file's `input:` picks the file (highest `version` group of the
             spec's job.filename_regex); FILE arguments win over it.
+            Shot list (job.yaml `shots:`, cmr.shots): --shot NAME | --shots A,B | --all-shots
+            (one report per shot, BATCH summary, exit = worst).
+  cmr shots list [SHOT...] [--job J | --job-dir D | --no-job]
+  cmr job init SHOT_ROOT [--job-dir DIR] [--shot NAME] [--depth N]
   cmr waive REPORT.json [--finding N ... | --all-check CHECK_ID] --reason TEXT [--expires D]
-            [-o WAIVERS.yaml] [--job J | --job-dir D | --no-job] [--any-job]
+            [-o WAIVERS.yaml] [--job J | --job-dir D | --no-job] [--shot NAME] [--any-job]
             (no --finding/--all-check: list waivable findings)
   cmr waive --category CHECK_ID [--class KIND] [--edge E | --channel C] [--frames A-B]
             --max-severity info|warn|fail --reason TEXT [--expires D] [-o WAIVERS.yaml]
@@ -59,9 +63,9 @@ LOG = log.get("cli")
 SAFE_OPTS = {"--mode", "--fail-on", "--log-level", "--report", "--filter-threads", "--quality",
              "--max-findings", "--finding", "--max-severity", "--edge", "--channel", "--class",
              "--region", "--raster",
-             "-n", "--last"}
+             "-n", "--last", "--depth"}
 SAFE_WORDS = {"check", "waive", "probe", "profiles", "list", "show", "doctor", "logs", "path",
-              "tail", "collect"}
+              "tail", "collect", "shots", "job", "init"}
 
 
 def _profile_name(name: str) -> str:

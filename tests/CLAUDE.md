@@ -236,7 +236,15 @@ to run with a writable "protected" folder (guards).
   old_date. `tests/test_slate_exr_media.py` (slow; needs tesseract via CMR_TESSERACT or PATH,
   skipped without): clean passes and each defect = exactly one slate.content FAIL on the
   right field at 4096x2304 and 1920x1080; version from a version folder (folder_regex); the
-  `templates/comp_job` set end to end (input pick, JPEG offline, matte offset). Runtime ~35 s.
+  `templates/comp_job` set end to end (shot list row via `--shot`, input pick, JPEG offline, matte offset). Runtime ~35 s.
+
+Shot list (job.yaml `shots:`): `tests/unit/test_shot_list.py` (no media: header-only EXR; smoke =
+one row equals the hand-written per-shot job file, a job file without a list is unchanged; CSV
+validation with row numbers, tokens and regex escaping, cell overrides, frames rules, waive picks
+the report's shot, `cmr shots list`, batch with config errors), `tests/unit/test_job_init.py`
+(read-only scan, draft contents, no overwrite, protected root), `tests/test_shot_list_media.py`
+(ffmpeg EXR sequences: `--shot`, `--all-shots` with a short render FAIL and a skip row, `--shots`
+with `-o`; ~1 s).
   Media under $CMR_TEST_MEDIA/exr_slate. Tesseract on the dev machine: the analysis env's
   conda-forge tesseract 5.5.2 (not on PATH; set CMR_TESSERACT).
 - `tests/unit/test_slate_exr.py` (no OCR; smoke): integer/regex/date rules, regex rendering,
