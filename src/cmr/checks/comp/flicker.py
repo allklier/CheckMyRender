@@ -26,6 +26,11 @@ Kinds (one frame/run analysis, four outputs):
             nearby, 1-frame runs, percent alpha: noisy hair, motion blur, soft edges;
   pumping - periodic oscillation of the matte's opacity LEVEL (cumulative motion-compensated
             frame-to-frame opacity ratio, detrended), periods 2..`max_period`, percent amplitude.
+And a timing defect, not flicker:
+  hold    - a run of 1..`max_hold` frames (near) identical to the frame before it while the
+            matte moves clearly before AND after the run in the same direction (a repeated
+            frame / stutter: the matte stops following the picture); score = the motion per
+            frame that was expected, percent of the width. Pair change, see `hold_candidates`.
 """
 from __future__ import annotations
 
@@ -36,6 +41,7 @@ import numpy as np
 from .core import Region, warp
 
 KINDS = ("global", "local", "soft", "pumping")
+FINDING_KINDS = KINDS + ("hold",)
 
 
 @dataclass
@@ -67,12 +73,20 @@ class FlickerCfg:
     min_cycles: float = 3.0        # pumping: at least this many periods inside the window
     window: int = 64               # pumping: analysis window (frames), hop window / 2
     peak_share: float = 0.4        # pumping: the peak's share of the residual power (period band)
+    max_hold: int = 4              # hold: longest run of repeated frames (longer = a still matte)
+    hold_ratio: float = 0.2        # hold: run change < this x the smaller neighbouring change
+    hold_min_change: float = 0.002  # hold: neighbouring changes below this (alpha) = no motion
+    hold_min_cos: float = 0.5      # hold: motion before and after must point the same way
+    hold_window: int = 8           # hold: pairs each side whose 75th percentile also bounds the
+                                   # reference (a flicker next to the run inflates its neighbours)
     thresholds: dict = field(default_factory=lambda: dict(THRESHOLDS))
 
 
 # Defaults per kind (score units: percent opacity / alpha); set on the surrogate validation
 # (CLAUDE.md "inputs.matte_stability").
-THRESHOLDS = {"global": 2.0, "local": 6.0, "soft": 5.0, "pumping": 1.5}
+THRESHOLDS = {"global": 2.0, "local": 6.0, "soft": 5.0, "pumping": 1.5, "hold": 0.1}
+# hold: expected motion (the matte's median edge motion before the run, and after it) in percent
+# of the matte width per frame (0.1 = 1.9 px at 1920, 4.1 px at 4096)
 
 
 # --- flow and anchors ----------------------------------------------------------------------
@@ -355,8 +369,12 @@ def analyse_segment(frames, read, cfg: FlickerCfg):
 
     regions = []
     mot = {}                    # frame -> motion per frame (working px), from its anchor flow
+    change = [None] * n         # change[i] = pair change frames[i - 1] -> frames[i] (hold)
     for i in range(1, n - 1):
         f = frames[i]
+        for q in ((i, i + 1) if i == n - 2 else (i,)):
+            change[q] = pair_change(get(frames[q - 1]), get(frames[q]), cfg)
+            series[frames[q]]["change"] = None if change[q] is None else round(change[q], 6)
         for w in range(1, cfg.max_run + 1):
             if i + w >= n:
                 break
@@ -389,7 +407,18 @@ def analyse_segment(frames, read, cfg: FlickerCfg):
                                   supports, cfg, thr, mot.pop(f))
         buf.pop(frames[i - 1], None)
     pumping = pumping_events(frames, series, supports, cfg)
-    return {"regions": regions, "series": series, "pumping": pumping}
+    holds = []
+    for s, k in hold_candidates(change, cfg):
+        ev = hold_motion([_preblur(read(frames[q]), cfg) for q in (s - 2, s - 1, s + k - 1, s + k)],
+                         cfg)
+        if ev is None:
+            continue
+        ev.update(first=frames[s], last=frames[s + k - 1], held=frames[s - 1], run=k,
+                  before=frames[s - 2], after=frames[s + k],
+                  change_ratio=round(max(change[s:s + k]) / min(change[s - 1], change[s + k]), 4),
+                  bbox=supports.get(frames[s - 1]) or support_box(read(frames[s - 1]), cfg))
+        holds.append(ev)
+    return {"regions": regions, "series": series, "pumping": pumping, "holds": holds}
 
 
 def motion_factor(mot, cfg: FlickerCfg):
@@ -520,3 +549,114 @@ def pumping_events(frames, series, supports, cfg: FlickerCfg):
         else:
             merged.append(dict(h))
     return merged
+
+
+# --- hold / stutter (a timing defect, not flicker) ----------------------------------------------
+def pair_change(x, y, cfg: FlickerCfg):
+    """Mean |x - k y| (alpha) over the pixels where either frame is > `soft_lo` (None when fewer
+    than `min_support_px`), k = `level_ratio` (an opacity change, a fade, is divided out): how
+    much the matte's SHAPE changed from one frame to the next."""
+    m = np.maximum(x, y) > cfg.soft_lo
+    if int(m.sum()) < cfg.min_support_px:
+        return None
+    return float(np.abs(x - level_ratio(x, y, cfg) * y)[m].mean())
+
+
+def hold_candidates(change, cfg: FlickerCfg, ratio=None, min_change=None):
+    """Runs of pairs s..s+k-1 (pair q = frame q-1 -> frame q; 1 <= k <= `max_hold`) whose change
+    is below `hold_ratio` x the reference = the smaller change of the pairs just before (s-1) and
+    after (s+k), both >= `hold_min_change`, and at most the 75th percentile of the pairs within
+    `hold_window` around the run (with >= 4 of them; a dip or pop next to the run makes its
+    neighbour pairs large, the window shows the shot's usual change); frames s..s+k-1 then
+    repeat frame s-1. Only the maximal run
+    qualifies (inside a longer run the neighbour pair is itself small). Needs frame s-2 (pair
+    s-1). -> [(s, k)] non-overlapping. Also used on the render's own changes (`ratio`)."""
+    ratio = cfg.hold_ratio if ratio is None else ratio
+    lo = cfg.hold_min_change if min_change is None else min_change
+    n = len(change)
+    out, s = [], 2
+    while s < n - 1:
+        hit = None
+        for k in range(1, cfg.max_hold + 1):
+            if s + k >= n:
+                break
+            run = change[s:s + k]
+            b, a = change[s - 1], change[s + k]
+            if any(c is None for c in run) or b is None or a is None:
+                break
+            ref = min(a, b)
+            win = [c for c in change[max(1, s - cfg.hold_window):s] +
+                   change[s + k:s + k + cfg.hold_window] if c is not None]
+            if len(win) >= 4:
+                ref = min(ref, float(np.percentile(win, 75)))
+            if min(a, b) >= lo and max(run) < ratio * ref:
+                hit = k
+                break
+            if max(run) >= ratio * b:
+                break               # a longer run's reference is <= b: none can qualify
+        if hit:
+            out.append((s, hit))
+            s += hit + 1
+        else:
+            s += 1
+    return out
+
+
+def hold_motion(quad, cfg: FlickerCfg):
+    """quad = [frame s-2, s-1 (the held frame), s+k-1 (its last repeat), s+k] (working res,
+    pre-blurred). Velocity before the run = -flow(s-1 -> s-2), after = flow(s+k-1 -> s+k), both on
+    the held frame's edge pixels (0.05 < a < 0.95; else its support). A hold needs the matte to
+    move clearly before and after (90th percentile of the edge speed >= the `hold` threshold,
+    percent of the width: a key or matte with mostly still edges and one moving element still
+    counts) in the same direction (median cosine over the edge pixels that move >= the threshold
+    both times >= `hold_min_cos`: a reversal of motion, a hand turning back, has a still pair at
+    its turning point). -> {expected_pct, expected_px, after_px,
+    direction_cos} or None."""
+    b2, b1, h, a1 = quad
+    vb = -flow_alpha(b1, b2, cfg)
+    va = flow_alpha(h, a1, cfg)
+    m = (b1 > cfg.soft_lo) & (b1 < cfg.soft_hi)
+    if int(m.sum()) < cfg.min_support_px:
+        m = b1 > cfg.support
+        if int(m.sum()) < cfg.min_support_px:
+            return None
+    sb = np.hypot(vb[..., 0], vb[..., 1])[m]
+    sa = np.hypot(va[..., 0], va[..., 1])[m]
+    exp_px = float(np.percentile(sb, 90)) * cfg.scale
+    aft_px = float(np.percentile(sa, 90)) * cfg.scale
+    thr = cfg.thresholds.get("hold", THRESHOLDS["hold"]) / 100 * b1.shape[1] * cfg.scale
+    if exp_px < thr or aft_px < thr:
+        return None
+    mv = (sb * cfg.scale >= thr) & (sa * cfg.scale >= thr)
+    if not mv.any():
+        return None
+    dot = (vb[..., 0] * va[..., 0] + vb[..., 1] * va[..., 1])[m][mv]
+    cos = float(np.median(dot / np.maximum(sb[mv] * sa[mv], 1e-6)))
+    if cos < cfg.hold_min_cos:
+        return None
+    return {"expected_pct": round(100 * exp_px / (b1.shape[1] * cfg.scale), 3),
+            "expected_px": round(exp_px, 2), "after_px": round(aft_px, 2),
+            "direction_cos": round(cos, 3)}
+
+
+def picture_change(x, y):
+    """Mean |x - y| of two render frames' luminance, compressed v / (1 + |v|) so linear EXR and
+    0..1 video both land in 0..1 (render-side test of a matte hold)."""
+    return float(np.abs(x - y).mean())
+
+
+def picture_lum(rgb):
+    v = np.nan_to_num(np.asarray(rgb, np.float32)).mean(axis=-1)
+    return v / (1.0 + np.abs(v))
+
+
+def render_state(lums, run, ratio):
+    """lums = render luminance (picture_lum) of frames before, held, the run's `run` frames,
+    after. "holds" when the render repeats over the same run (the run test of `hold_candidates`
+    with `ratio`: the matte then follows the picture), "still" when the render does not change
+    at all around the run, else "moves"."""
+    ch = [None] + [picture_change(lums[q - 1], lums[q]) for q in range(1, len(lums))]
+    if max(ch[1:]) < 1e-6:
+        return "still"
+    hit = (2, run) in hold_candidates(ch, FlickerCfg(max_hold=run), ratio=ratio, min_change=1e-9)
+    return "holds" if hit else "moves"

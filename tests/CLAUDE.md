@@ -349,7 +349,10 @@ with `-o`; ~1 s).
   CACHE --check comp.dark_fringe [--frames 6] [--json OUT] [--threshold T]`; results in
   src/cmr/checks/comp/CLAUDE.md.
 - Matte stability (D43): `tests/comp/test_matte_stability.py` (smoke gates on small synthetic
-  mattes from `tests/comp/matte_synth.py`; slow end to end + category waiver). Surrogate
+  mattes from `tests/comp/matte_synth.py`, incl. planted `hold` / `near_hold` and the
+  `kind_severity` schema; slow end to end + category waiver + hold/soft severities on two
+  mattes). The validator also keeps a "render" proxy per control (`*_render.npy`, 512 px:
+  synthetic = the clean matte, keys = the plate) for the hold render test. Surrogate
   validation (numbers only, never in pytest): `PYTHONNOUSERSITE=1 PYTHONPATH=src heavy <tier
   env>/bin/python tests/comp/validate_flicker.py CACHE [--width 1024] [--sweep] [--only a,b]
   [--json OUT]` (CACHE outside the repo: clean mattes as float16 .npy, ~200 MB per shot; stock
