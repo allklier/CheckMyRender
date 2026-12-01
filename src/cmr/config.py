@@ -249,6 +249,10 @@ def job_inputs(inp: dict | None, base: Path) -> dict | None:
             raise ConfigError(f"job inputs: sources[{i}].file {s['file']!r}: an EXR sequence "
                               "(name.####.exr, name.%04d.exr, one frame or a folder)")
         out["sources"].append({"file": f, "colour": s.get("colour"), "offset": s.get("offset")})
+        if s.get("role"):
+            out["sources"][-1]["role"] = s["role"]
+    if sum(1 for s in out.get("sources") or [] if s.get("role") == "base") > 1:
+        raise ConfigError("job inputs: sources: only one entry may have `role: base`")
     return out
 
 

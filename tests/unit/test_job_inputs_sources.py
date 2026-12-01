@@ -76,3 +76,17 @@ def test_source_pair_by_number_minus_offset():
     assert SourceInput("f").pair(media, 1, seq) == 0              # render 1001 = source 1001
     assert SourceInput("f", offset=2).pair(media, 3, seq) == 0    # render 1003 = source 1001
     assert SourceInput("f", offset=2).pair(media, 1, seq) is None
+
+
+@pytest.mark.smoke
+def test_base_role(files):
+    srcs = [{"file": "plates/a/pa.####.exr"}, {"file": "plates/b", "role": "base"}]
+    ji = JobInputs.from_settings(job_settings(job(files, {"sources": srcs}))["inputs"])
+    assert ji.base_index() == 1 and ji.given()["sources"][1]["role"] == "base"
+    assert "role" not in ji.given()["sources"][0]
+    first = JobInputs.from_settings(job_settings(job(files, {"sources": srcs[:1]}))["inputs"])
+    assert first.base_index() == 0 and JobInputs().base_index() is None
+    with pytest.raises(ConfigError, match="only one entry"):
+        job_settings(job(files, {"sources": [dict(s, role="base") for s in srcs]}))
+    with pytest.raises(ConfigError, match="invalid"):
+        job_settings(job(files, {"sources": [{"file": "plates/b", "role": "background"}]}))

@@ -89,13 +89,14 @@ def job(tmp_path_factory):
     return d
 
 
-def run(d, matte, src_offset=0, tag="r"):
+def run(d, matte, src_offset=0, tag="r", base_b=False):
     off = {"file": "ref/sh_ref####.jpg", "offset": OFF}
     if matte is not None:
         off["matte"] = matte
     (d / f"{tag}.yaml").write_text(yaml.safe_dump({"job_version": 1, "inputs": {
         "offline": off, "sources": [{"file": "A/plA.####.exr", "offset": 0},
-                                    {"file": "B", "colour": "lin_sgamut3cine", "offset": src_offset}]}}))
+                                    {"file": "B", "colour": "lin_sgamut3cine", "offset": src_offset,
+                                     **({"role": "base"} if base_b else {})}]}}))
     rc = main(["check", "--spec", str(d / "s.yaml"), "--profile", str(d / "p.yaml"), "--job",
                str(d / f"{tag}.yaml"), "--report", "json", "-o", str(d / f"rep_{tag}"),
                "--max-findings", "0", str(d / "final")])
@@ -112,6 +113,9 @@ def test_split_screen_confusion_offset_matte_content(job):
     assert sc[1]["severity"] == "PASS", sc[1]["message"]
     assert sc[2]["severity"] == "WARN" and "read as ACES AP1" in sc[2]["message"], sc[2]["message"]
     assert 0.3 < sc[1]["evidence"][0]["share"] < 0.6 and 0.3 < sc[2]["evidence"][0]["share"] < 0.6
+    (base,) = [f for f in by["source.colour"] if f["evidence"][0].get("kind") == "base"]
+    assert base["severity"] == "PASS" and base["evidence"][0]["source"] == 1    # first entry
+    assert base["evidence"][0]["share"] >= 0.40
     off = {f["evidence"][0]["source"]: f for f in by["inputs.source_offset"]}
     assert off[0]["severity"] == "PASS" and off[1]["severity"] == "PASS", [f["message"] for f in off.values()]
     (m,) = by["offline.matte"]
@@ -132,6 +136,9 @@ def test_wrong_offset_and_matte_declarations(job):
         in off[1]["message"], off[1]["message"]
     (m,) = by["offline.matte"]
     assert m["severity"] == "WARN" and "declared none" in m["message"]
-    rc, by = run(job, None, tag="undeclared")
+    rc, by = run(job, None, tag="undeclared", base_b=True)
+    (base,) = [f for f in by["source.colour"] if f["evidence"][0].get("kind") == "base"]
+    assert base["evidence"][0]["source"] == 2 and base["evidence"][0]["role"] == "set"
+    assert base["severity"] == "PASS"
     (m,) = by["offline.matte"]
     assert m["severity"] == "INFO" and "aspect: 2.39" in m["message"], m["message"]

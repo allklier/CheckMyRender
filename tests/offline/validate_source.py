@@ -60,6 +60,40 @@ CASES = {
 }
 
 
+# generic split screens (make_element_surrogate.py) and the half split (make_source_surrogate.py
+# --frames 40 --variants split_clean split_b_acescg split_wrongtake split_b_grade)
+GC = ("offline.content", "source.colour", "inputs.source_offset")
+AB, ABC = ["A", "B"], ["A", "B", "C"]
+GENERIC = {
+    **{f"actor_a{a}": (f"actor_a{a}", f"slap_actor_a{a}", AB, {"aspect": 2.39}, None, GC)
+       for a in (5, 12, 25, 50, 70)},
+    **{f"actor_a{a}_vs_plateA": (f"actor_a{a}", "plateA_only", AB, {"aspect": 2.39}, None,
+                                 ("offline.content",)) for a in (5, 25, 70)},
+    "actor_refined_a25": ("actor_refined_a25", "slap_actor_a25", AB, {"aspect": 2.39}, None, GC),
+    **{f"actor_acescg_a{a}": (f"actor_acescg_a{a}", "slap_actor_a5", AB, {"aspect": 2.39}, None,
+                              ("source.colour",)) for a in (2, 3, 5, 10, 25)},
+    **{f"refocus_a{a}": (f"refocus_a{a}", f"slap_refocus_a{a}", AB, {"aspect": 2.39}, None, GC)
+       for a in (30, 60)},
+    "refocus_a60_vs_plateA": ("refocus_a60", "plateA_only", AB, {"aspect": 2.39}, None, ("offline.content",)),
+    "refocus_acescg_a60": ("refocus_acescg_a60", "slap_refocus_a60", AB, {"aspect": 2.39}, None, GC),
+    "three": ("three", "slap_three", ABC, {"aspect": 2.39}, None, GC),
+    "three_vs_plateA": ("three", "plateA_only", ABC, {"aspect": 2.39}, None, ("offline.content",)),
+    "three_c_acescg": ("three_c_acescg", "slap_three", ABC, {"aspect": 2.39}, None, GC),
+    "wrongshot": ("wrongshot", "slap_actor_a12", AB, {"aspect": 2.39}, None, GC),
+    "wrongshot_three": ("wrongshot", "slap_three", ABC, {"aspect": 2.39}, None, GC),
+}
+HALF = {
+    "half_clean": ("split_clean", "split_239", AB, {"aspect": 2.39}, None, GC),
+    "half_clean_vs_takeA": ("split_clean", "split_takeA", AB, {"aspect": 2.39}, None, ("offline.content",)),
+    "half_b_grade": ("split_b_grade", "split_239", AB, {"aspect": 2.39}, None, GC),
+    "half_b_acescg": ("split_b_acescg", "split_239", AB, {"aspect": 2.39}, None, GC),
+    "half_wrongplate_b": ("split_wrongtake", "split_239", AB, {"aspect": 2.39}, None, GC),
+}
+SETS = {"generic": GENERIC, "half": HALF}
+for _d in SETS.values():
+    CASES.update(_d)
+
+
 def run_case(root: Path, name: str, quality: str) -> dict:
     final, offline, sources, matte, stype, checks = CASES[name]
     d = root / "jobs" / name
@@ -105,13 +139,18 @@ def brief(res: dict) -> list[str]:
 def main(argv=None):
     ap = argparse.ArgumentParser()
     ap.add_argument("root")
-    ap.add_argument("--cases", nargs="*", default=list(CASES))
+    ap.add_argument("--cases", nargs="*")
+    ap.add_argument("--set", choices=sorted(SETS), help="run a case set instead of --cases")
     ap.add_argument("--quality", default="high")
     ap.add_argument("--json")
     a = ap.parse_args(argv)
     root = Path(a.root).resolve()
     allres = []
-    for c in a.cases:
+    if a.set:
+        cases = list(SETS[a.set])
+    else:
+        cases = a.cases or [c for c in CASES if not any(c in d for d in SETS.values())]
+    for c in cases:
         r = run_case(root, c, a.quality)
         allres.append(r)
         print("\n".join(brief(r)), flush=True)

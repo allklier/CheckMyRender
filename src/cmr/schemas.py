@@ -139,7 +139,10 @@ JOB_SCHEMA = {
                             "file": {"type": "string", "minLength": 1},
                             "colour": {"type": "string",
                                        "pattern": "^[A-Za-z0-9][A-Za-z0-9_.+-]*$"},
-                            "offset": {"type": "integer"}}}}}},
+                            "offset": {"type": "integer"},
+                            # the background (base) plate of a multi-plate shot (D41 addendum);
+                            # default the first entry; at most one entry may say so
+                            "role": {"enum": ["base"]}}}}}},
         "deliverables": {
             "type": "object", "additionalProperties": False,
             "properties": {
