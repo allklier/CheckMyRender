@@ -28,7 +28,9 @@ checks:
   # Against the editorial offline (D36). Needs inputs.offline. A single-shot render has no
   # neighbour shots: per-shot colour against a display offline is informational (INFO), plus
   # the whole-job note (scene-referred offline) and the measured frame offset.
-  offline.colour: {severity: warn}
+  # OFF (user decision 2026-12-01): against a graded display offline the colour numbers were
+  # noise on a real job; the offline serves as framing/content reference (matte, content below).
+  offline.colour: {enabled: false, severity: warn}
   # Letterbox/pillarbox of the offline vs inputs.offline.matte (D36 addendum)
   offline.matte: {severity: warn}
   # Share of the offline's structure the render reproduces, per shot type (D42)
