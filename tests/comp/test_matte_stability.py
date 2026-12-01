@@ -129,7 +129,9 @@ def job(tmp_path_factory):
     (d / "s.yaml").write_text(yaml.safe_dump({"spec_version": 1, "video": {"fps": "24"}, "timing": {
         "head_layout": [{"type": "slate", "frames": 1}, {"type": "program"}]}}))
     (d / "p.yaml").write_text(yaml.safe_dump({"profile_version": 1, "name": "p", "checks": {
-        "inputs.matte_stability": {"matte_out": str(d / "red")}}}))
+        # tile 16: the 384 px matte's element is smaller than the 4 tiles of 64 px a global
+        # verdict needs (it would be reported as local)
+        "inputs.matte_stability": {"matte_out": str(d / "red"), "tile": 16}}}))
     (d / "job.yaml").write_text(yaml.safe_dump({"job_version": 1, "inputs": {"mattes": [
         {"folder": "pre", "pattern": "m.####.exr", "offset": 1}]}}))
     return d

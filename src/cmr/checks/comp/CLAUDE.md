@@ -359,3 +359,53 @@ SKIPPED without mattes), over the render's PROGRAM range, frames paired by `Matt
   `use_cuts`, `matte_out`. Quality: flicker is a frame-to-frame event, so BOTH modes read every
   frame (sampling frames would turn a 1-frame dip into an unseen one); fast halves the working
   width.
+- **Validation** (2026-12-01, `tests/comp/validate_flicker.py CACHE --width 1024 --sweep`;
+  1920x1080 mattes, 48 frames each, cleared material only, numbers only). Clean controls:
+  13 synthetic shots (`tests/comp/matte_synth.py`: static; soft disc + hair-like textured fringe
+  moving 2-6 px/frame with 5-sample motion blur; entering across the frame edge at 12 px/frame;
+  16-frame fade in and out; fast accelerating 25-40 px/frame; a cut; non-rigid breathing
+  fringe) and luminance keys of the 4 cleared plates (farm, city, woman, plate7: 2 px blur,
+  smoothstep between the first frame's 55th and 75th luminance percentile; real motion, large
+  soft areas, real keyer jitter). Width 1024 (= fast; high-width spot checks below):
+
+  | control | global tracks | local tracks | soft tracks | pumping |
+  |---|---|---|---|---|
+  | 13 synthetic (624 frames) | 0 | 0 (best 5.4, fast move) | 0 (best 4.8, fast move) | 0 |
+  | key farm (flowers in wind) | 0 | 1 (9.3) | 20 (best 8.9) | 0 |
+  | key city (stock clip holds every 5th frame + traffic) | 0 | 0 | 9 (10.9) | 0 |
+  | key woman (fast pass-through, mean frame change 12x) | 1 (15.1) | 3 (42.5) | 1 (5.8) | 0 |
+  | key plate7 | 0 | 0 | 11 (10.5) | 0 |
+
+  Planted (2 seeds x 8 bases: move, sway, fast, 4 keys): global dips/spikes 5-20 % found 28/32
+  (the 4 misses: the fast element had left the frame on the planted frame); local 1-3 frame dips
+  (depth 0.3-0.6, radius 4-8 % of the width) 14/16 (misses: on the fast 25-40 px/frame element,
+  motion gate), margins over the best clean local of the same base +3.9 .. +55 (lowest: key
+  woman +3.9 / +9.8 against its own pass-through hits, key city +8.4); global margins >= +8.9
+  except key woman (-3.5 / +3.5 against its 15.1 pass-through track); pumping (P 2-6, 8-14 % peak to peak) 16/16, amplitude = half the
+  peak to peak; soft noise (sigma 0.05-0.2, 1.5 px correlated) on synthetic bases found at
+  sigma >= ~0.15 (score 5.9-6.6), not at 0.1 (3.3-4.6); on keys not separable (their own jitter
+  is 9-11). Sweep (smallest found, 4 bases incl. 2 keys, identical on all): global 2 % (score =
+  depth; 1 % not), local 10 % alpha at tile scale for 1- and 3-frame runs (5 % not), pumping 3 %
+  peak to peak at periods 3, 4, 12 and 5 % at 2, 6, 8 (amplitude threshold 1.5 = 3 % p-p),
+  soft: synthetic sigma 0.08 not found (3.3).
+  Native width (1920, like high on 1080p): global/local identical; soft more sensitive (sigma
+  0.1: 4.8, 0.2: 8.2 vs 3.7 / 6.5) but key soft jitter as well (10-14).
+  Thresholds set from this: global 2 (clean max 0 except the pass-through), local 6 (synthetic
+  clean max 5.4), pumping 1.5 (clean max < 1), soft 5 (synthetic clean max 4.8 at 1024, 5.2 at
+  1920: soft is the weakest kind; real keys exceed it with their natural jitter).
+- **Runtime** (dev machine, 12 threads, cpu-mode fast; 4096x2304 half-float single-channel EXR,
+  one moving element): fast (width 1024) 0.13 s read + 0.14 s analysis = 0.26 s/frame; high
+  (2048) 0.16 + 0.62 = 0.78 s/frame. 1080p at 1024: 0.16 s/frame. CPU only.
+- **Known limits**: flicker on an element moving faster than ~2 % of the width per frame, or in
+  a frame in turmoil, is not judged (motion gate); a local dip within the motion distance of the
+  element's own edge can be explained by an unmoved anchor; content within half a tile of the
+  frame edge is not judged; soft-area flicker below ~15 % noise is not found, and real keys of
+  grainy or fluttering material show soft findings (genuine jitter, not separable from flicker:
+  read the summary's median soft jitter, raise `thresholds.soft` per job); a small element
+  (< 4 tiles) has no global verdict (its pulse reads as local); pumping on part of the matte only
+  is seen as repeated local runs (periods 2-6), not as pumping; pumping is not painted in the
+  red matte. Real ML mattes: UNVERIFIED (thresholds need a real job).
+- Tests: tests/comp/test_matte_stability.py (smoke: clean static/move/enter/fade/cut/sway give
+  nothing; a 1-frame 10 % global dip found on its frame; a 2-frame local dip found as one run with
+  the right box; soft noise and pumping found; nothing across a cut; slow: `cmr check` end to end
+  with offset, matte gap, red matte, report fields; category region waiver).
