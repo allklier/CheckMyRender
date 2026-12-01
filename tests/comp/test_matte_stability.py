@@ -106,6 +106,70 @@ def test_never_across_a_cut():
     assert regs
 
 
+def holds(alphas, cuts=()):
+    from cmr.checks.comp import flicker
+    cfg = flicker.FlickerCfg(scale=1920 / SIZE[0])
+    return flicker.analyse_segment(list(range(len(alphas))), lambda f: alphas[f], cfg)["holds"]
+
+
+@pytest.mark.smoke
+@pytest.mark.parametrize("scene", ["static", "move", "enter", "fade", "fast", "sway"])
+def test_clean_mattes_have_no_hold(scene):
+    import matte_synth as ms
+    al, _ = ms.scene(scene, n=14, size=SIZE, seed=1)
+    assert not holds(al)
+
+
+@pytest.mark.smoke
+@pytest.mark.parametrize("defect,run", [("hold", 1), ("hold", 3), ("near_hold", 2)])
+def test_hold_found_with_its_run_and_motion(defect, run):
+    import matte_synth as ms
+    al, _ = ms.scene("move", n=14, size=SIZE, seed=1)
+    pa, truth, info = ms.plant(al, defect, frames=[6], run=run)
+    (h,) = holds(pa)
+    assert (h["first"], h["last"], h["held"], h["run"]) == (6, 5 + run, 5, run)
+    assert h["expected_pct"] >= 0.1 and h["after_px"] > h["expected_px"] and h["direction_cos"] > 0.9
+
+
+@pytest.mark.smoke
+def test_still_matte_and_reversal_are_not_holds():
+    """A repeated frame of a matte that does not move is not a hold; a still pair at the turning
+    point of a motion that reverses is not either (direction gate)."""
+    import matte_synth as ms
+    al, _ = ms.scene("static", n=14, size=SIZE, seed=1)
+    assert not holds([al[min(i, 5)] if i in (5, 6) else al[i] for i in range(14)])
+    al, _ = ms.scene("move", n=14, size=SIZE, seed=1)
+    back = al[:7] + al[6::-1][:7]                      # forward, one still pair, then back
+    assert not holds(back)
+
+
+@pytest.mark.smoke
+def test_render_hold_test():
+    """The render repeats over the run (a plate that holds): the matte follows it."""
+    import numpy as np
+    from cmr.checks.comp import flicker
+    rng = np.random.default_rng(0)
+    pic = [rng.uniform(0, 1, (32, 32, 3)).astype(np.float32) for _ in range(6)]
+    lum = [flicker.picture_lum(p) for p in pic]
+    assert flicker.render_state(lum[:5], 2, 0.5) == "moves"
+    held = [lum[0], lum[1], lum[1] + 0.001, lum[1], lum[4]]
+    assert flicker.render_state(held, 2, 0.5) == "holds"
+    assert flicker.render_state([lum[0]] * 5, 2, 0.5) == "still"
+
+
+@pytest.mark.smoke
+def test_kind_severity_param():
+    """soft defaults to INFO, a profile can raise it; unknown kinds/levels are config errors."""
+    from cmr.checks.inputs_stability import KIND_SEVERITY, MatteStability
+    from jsonschema import Draft202012Validator
+    assert KIND_SEVERITY == {"soft": "info"}
+    v = Draft202012Validator(MatteStability.params_schema)
+    assert v.is_valid({"kind_severity": {"soft": "warn", "hold": "info"}})
+    assert not v.is_valid({"kind_severity": {"sfot": "warn"}})
+    assert not v.is_valid({"kind_severity": {"soft": "loud"}})
+    assert v.is_valid({"thresholds": {"hold": 0.2}, "max_hold": 6, "hold_render": False})
+
+
 # --- end to end ---------------------------------------------------------------------------
 @pytest.fixture(scope="module")
 def job(tmp_path_factory):
@@ -182,3 +246,55 @@ def test_category_region_waiver(job, tmp_path):
     rc = main(args + ["-o", str(tmp_path / "b"), "--waivers", str(wfile), str(d / "final")])
     rep2 = json.loads((tmp_path / "b" / "cmr_report_latest.json").read_text())
     assert rc == 0 and rep2["summary"]["counts"].get("WAIVED") == 1
+
+
+@needs_exr
+@pytest.mark.slow
+def test_end_to_end_hold_and_kind_severity(tmp_path):
+    """Two mattes: matte 1 repeats one frame while it moves (hold, WARN; the render moves),
+    matte 2 has soft-area noise (soft, INFO by default; WARN when the profile raises it)."""
+    import numpy as np
+    import matte_synth as ms
+    from test_comp_fringe import write_exr
+    d = tmp_path
+    for sub in ("final", "pre"):
+        (d / sub).mkdir()
+    n = 12
+    al, _ = ms.scene("move", n=n, size=SIZE, seed=2)
+    held, *_ = ms.plant(al, "hold", frames=[6], run=1)
+    noisy, *_ = ms.plant(al, "soft", amount=0.15)
+    write_exr(d / "final" / "sh.1000.exr", np.zeros((SIZE[1], SIZE[0], 3), np.float32), ("R", "G", "B"))
+    for k in range(n):                       # the render follows the clean matte
+        write_exr(d / "final" / f"sh.{1001 + k:04d}.exr", np.repeat(al[k][..., None], 3, 2),
+                  ("R", "G", "B"))
+        write_exr(d / "pre" / f"h.{1001 + k:04d}.exr", held[k][..., None], ("A",))
+        write_exr(d / "pre" / f"s.{1001 + k:04d}.exr", noisy[k][..., None], ("A",))
+    (d / "s.yaml").write_text(yaml.safe_dump({"spec_version": 1, "video": {"fps": "24"}, "timing": {
+        "head_layout": [{"type": "slate", "frames": 1}, {"type": "program"}]}}))
+    (d / "job.yaml").write_text(yaml.safe_dump({"job_version": 1, "inputs": {"mattes": [
+        {"folder": "pre", "pattern": "h.####.exr"}, {"folder": "pre", "pattern": "s.####.exr"}]}}))
+
+    def check(params, out):
+        (d / "p.yaml").write_text(yaml.safe_dump({"profile_version": 1, "name": "p", "checks": {
+            "inputs.matte_stability": {"tile": 16, **params}}}))
+        main(["check", "--spec", str(d / "s.yaml"), "--profile", str(d / "p.yaml"), "--job",
+              str(d / "job.yaml"), "--report", "json", "-o", str(d / out), str(d / "final")])
+        rep = json.loads((d / out / "cmr_report_latest.json").read_text())
+        return [f for f in rep["files"][0]["findings"] if f["check_id"] == "inputs.matte_stability"
+                and f["evidence"][0]["kind"] not in ("summary", "over_budget")]
+
+    fs = check({}, "a")
+    hold = [f for f in fs if f["evidence"][0]["kind"] == "hold"]
+    assert len(hold) == 1, [f["message"] for f in fs]
+    f, e = hold[0], hold[0]["evidence"][0]
+    # matte frame 1007 (index 6) repeats 1006; render file frame 7 (slate = file frame 0)
+    assert f["severity"] == "WARN" and f["frame_start"] == f["frame_end"] == 7
+    assert e["matte_frames"] == [1007, 1007] and e["features"]["held_matte_frame"] == 1006
+    assert e["features"]["render"] == "moves" and e["score"] >= 0.1
+    soft = [f for f in fs if f["evidence"][0]["kind"] == "flicker_soft"
+            and f["evidence"][0]["matte"] == 1]
+    assert soft and all(f["severity"] == "INFO" for f in soft)
+    fs = check({"kind_severity": {"soft": "warn"}}, "b")
+    soft = [f for f in fs if f["evidence"][0]["kind"] == "flicker_soft"
+            and f["evidence"][0]["matte"] == 1]
+    assert soft and all(f["severity"] == "WARN" for f in soft)

@@ -110,7 +110,11 @@ def plant(alphas, defect, seed=0, strength=1.0, frames=None, amount=None, period
                 frame where 0.1 < alpha < 0.9
       pumping - alpha x (1 - A (1 - cos(2 pi t / P)) / 2), P 2..6, A 6-15 % x strength (A =
                 peak to peak; the sinusoid's amplitude is A / 2)
-    `amount` (depth, sigma or A), `period` and `run` (local frames) fix the random choices."""
+      hold    - frames f..f+run-1 (run 1-3) repeat frame f-1 exactly (a stutter: the matte
+                stops following the picture; truth = the run frames)
+      near_hold - as hold, plus alpha noise (sigma `amount`, default 0.005, 1.5 px correlated) and
+                a 1 % opacity change on each repeat (a near-duplicate, e.g. re-rendered)
+    `amount` (depth, sigma or A), `period` and `run` (local / hold frames) fix the random choices."""
     import cv2
     rng = np.random.default_rng(seed + 1000)
     a = [x.copy() for x in alphas]
@@ -162,6 +166,18 @@ def plant(alphas, defect, seed=0, strength=1.0, frames=None, amount=None, period
             a[f] = a[f] * (1 - A * (1 - np.cos(2 * np.pi * f / P)) / 2)
             truth[f] = a[f] > 0.1
         info.update(period=P, amplitude=round(float(A), 4))
+    elif defect in ("hold", "near_hold"):
+        run = int(rng.integers(1, 4)) if run is None else run
+        f0 = frames[0] if frames else int(rng.integers(3, n - 3 - run))
+        sig = (0.005 if amount is None else amount) if defect == "near_hold" else 0.0
+        for j in range(run):
+            r = a[f0 - 1].copy()
+            if sig:
+                nz = cv2.GaussianBlur(rng.normal(0, 1, (h, w)).astype(np.float32), (0, 0), 1.5)
+                r = np.clip(r * 0.99 + np.where(r > 0.02, nz / (nz.std() + 1e-6) * sig, 0), 0, 1)
+            a[f0 + j] = r.astype(np.float32)
+            truth[f0 + j] = a[f0 + j] > 0.1
+        info.update(frames=list(range(f0, f0 + run)), sigma=sig)
     else:
         raise ValueError(defect)
     return [x.astype(np.float32) for x in a], truth, info

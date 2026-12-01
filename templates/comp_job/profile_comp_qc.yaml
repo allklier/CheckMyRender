@@ -41,7 +41,10 @@ checks:
   inputs.coverage: {}
   # Comp edges (D37) and the matte frame offset (D38); mattes from inputs.mattes.
   inputs.matte_offset: {severity: warn}
-  # Matte flicker over time (D43): global / local / soft (semi-transparent) / pumping, per matte
+  # Matte flicker over time (D43): global / local / soft (semi-transparent) / pumping, per matte,
+  # and holds (a matte frame repeated while the matte moves: timing). Soft-area flicker is INFO
+  # by default until real ML mattes have been measured; raise it with
+  #   inputs.matte_stability: {severity: warn, kind_severity: {soft: warn}}
   inputs.matte_stability: {severity: warn}
   comp.dark_fringe: {severity: warn}
   comp.bright_fringe: {severity: warn}

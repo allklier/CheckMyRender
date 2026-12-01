@@ -1857,13 +1857,18 @@ checks always use the configured offset.
 Mattes, especially ML-generated ones, can flicker: a frame where the whole matte is a few
 percent more or less opaque, an area that dips or pops for one to three frames, noisy
 semi-transparent pixels (hair, motion blur, soft edges), or a periodic pumping of the opacity.
+A matte can also HOLD: a frame repeats the one before it while the element keeps moving, so the
+matte no longer follows the picture for a frame or a few (a timing defect, reported as `hold`).
 `inputs.matte_stability` (analysis tier; off in stock profiles, on in
 `templates/comp_job/profile_comp_qc.yaml`) reads each job matte ALONE (the render is not
 decoded) over the program range, with the matte's `offset`, and compares every frame with the
 frames before and after it, moved with the matte's own motion. A change that goes the same
 way on both sides is flicker; an element entering or leaving, a fade, a cut (from the job
 edit) or a gap in the matte sequence is not. Fast-moving areas are trusted less (the motion
-cannot be followed reliably there).
+cannot be followed reliably there). For a hold the matte must move clearly before and after the
+repeated frames, in the same direction (a still matte, or a motion that turns back, is not a
+hold); the render is then read around the run (512 px wide, a few frames): when the picture
+holds too (a plate that repeats frames), the matte follows it and only the summary counts it.
 
 ```
   WARN    inputs.matte_stability: matte 1 (comp_matte_v01.######.exr): check: whole-matte opacity dip 8.9 % (1-frame run) at x 812, y 300 (1530x1700 px), matte frame 1026, score 8.88 (1 frame(s))
@@ -1871,14 +1876,27 @@ cannot be followed reliably there).
   INFO    inputs.matte_stability: matte 1 (...): 149 frame(s) in 1 segment(s) analysed; largest frame-to-frame opacity flicker 8.88 %, median soft-area jitter 0.4 %; 2 flicker finding(s)
 ```
 
+A hold reads like this:
+
+```
+  WARN    inputs.matte_stability: matte 1 (...): check: matte hold: 1 frame(s) repeat matte frame 1041 while the matte moves 6.2 px/frame before and 12.5 px/frame after (render: moves) at x 900, y 310 (1400x1650 px), matte frame 1042, score 0.152
+```
+
 Frames and timecodes are the RENDER's; `matte frames` are the matte file's numbers; the box is
 in the matte's pixels. Scores are percent: opacity change (global), alpha change averaged over
-about a 64 px tile (local, soft), amplitude (pumping). Parameters: `thresholds` (per kind:
-`global`, `local`, `soft`, `pumping`; see `src/cmr/checks/comp/CLAUDE.md` for the defaults and
-how they were set), `budget` (10 per kind and shot), `width` (working width: 2048 high / 1024
-fast; every frame is read in both modes, flicker is a frame-to-frame event), `tile` (64),
-`max_run` (3), `max_period` (24), `use_cuts`, `matte_out` (a red matte EXR sequence of the
-flagged areas, for you to view; never read by the assistant on NDA jobs). Reviewed areas are
+about a 64 px tile (local, soft), amplitude (pumping), the expected motion per frame as a
+percent of the matte width (hold). Severity: semi-transparent (`soft`) flicker is INFO by
+default until it has been measured on real ML mattes; every other kind takes the check's
+severity (WARN). `kind_severity` sets it per kind (`global`, `local`, `soft`, `pumping`, `hold`:
+`info`, `warn` or `fail`), e.g. `kind_severity: {soft: warn}` to gate on it. Parameters:
+`thresholds` (per kind: `global`, `local`, `soft`, `pumping`, `hold`; see
+`src/cmr/checks/comp/CLAUDE.md` for the defaults and how they were set), `budget` (10 per kind
+and shot), `width` (working width: 2048 high / 1024 fast; every frame is read in both modes,
+flicker is a frame-to-frame event), `tile` (64), `max_run` (3), `max_period` (24), `max_hold`
+(4: longer repeats are a still matte, not a hold), `hold_render` (true: read the render around a
+hold; false = never read it, the finding then says `render: not read`), `use_cuts`, `matte_out`
+(a red matte EXR sequence of the flagged flicker areas, for you to view; holds are not
+painted; never read by the assistant on NDA jobs). Reviewed areas are
 cleared with a category waiver with a region (`cmr waive --category inputs.matte_stability
 --region x,y,w,h --raster WxH ...`; the raster is the matte's).
 

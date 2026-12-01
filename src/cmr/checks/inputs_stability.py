@@ -7,10 +7,15 @@ of 1..3 frames against the frames before and after, warped with the matte's own 
 a frame or area that jumps against BOTH neighbours in the same direction is flicker; a monotone
 change (an element entering or leaving, a fade) is not. Kinds: `global` (whole-matte opacity
 pulse), `local` (a tile-sized area dips or pops), `soft` (noisy semi-transparent pixels: hair,
-motion blur, soft edges), `pumping` (periodic opacity oscillation). Method, defaults and
-validation: src/cmr/checks/comp/CLAUDE.md "inputs.matte_stability"; arrays: comp/flicker.py.
+motion blur, soft edges), `pumping` (periodic opacity oscillation); and `hold`, a timing defect:
+1..`max_hold` frames repeating their predecessor while the matte moves before and after (the
+render is read around such a run, `hold_render`: when the picture holds too, the matte follows
+it and nothing is reported beyond the summary). Method, defaults and validation:
+src/cmr/checks/comp/CLAUDE.md "inputs.matte_stability"; arrays: comp/flicker.py.
 
-Findings per matte: one WARN (default severity) per flicker track (frames = RENDER frames, so
+Severity per kind: `kind_severity` (default soft = INFO until real ML mattes are measured, the
+other kinds the check's severity, WARN). Findings per matte: one per flicker track or hold
+(frames = RENDER frames, so
 the timecode is the render's; evidence[0].bbox/raster in the MATTE's native pixels, the
 spatial-waiver contract), INFO when more tracks exceed the budget, and one summary line (PASS
 when nothing was found) with the per-frame series (coverage, mean alpha, soft share, opacity
@@ -28,8 +33,16 @@ from ..schemas import check_params
 # quality: working width of the matte (box reduction at read; every frame is read in both
 # modes because flicker is a frame-to-frame event: sampling frames would hide it)
 DEFAULTS = {"width": {"high": 2048, "fast": 1024}, "budget": 10, "tile": 64, "max_run": 3,
-            "max_period": 24, "use_cuts": True, "matte_out": None}
+            "max_period": 24, "use_cuts": True, "matte_out": None, "max_hold": 4,
+            "hold_render": True}
+# soft-area flicker is INFO until real ML mattes have been measured (user, 2026-12-01); a kind
+# not listed takes the check's severity
+KIND_SEVERITY = {"soft": "info"}
+RENDER_WIDTH = 512           # hold: render frames read this wide (box) around a candidate run
+RENDER_HOLD_RATIO = 0.5      # hold: the render holds too when its run change < this x neighbours
 _NUM = {"type": "number", "minimum": 0}
+_SEV = {"type": "string", "enum": ["info", "warn", "fail"]}
+_KINDS = ("global", "local", "soft", "pumping", "hold")
 
 
 @register
@@ -41,7 +54,11 @@ class MatteStability(AnalysisCheck):
     default_severity = "warn"
     params_schema = check_params(
         thresholds={"type": "object", "additionalProperties": False,
-                    "properties": {"global": _NUM, "local": _NUM, "soft": _NUM, "pumping": _NUM}},
+                    "properties": {k: _NUM for k in _KINDS}},
+        kind_severity={"type": "object", "additionalProperties": False,
+                       "properties": {k: _SEV for k in _KINDS}},
+        max_hold={"type": "integer", "minimum": 1, "maximum": 12},
+        hold_render={"type": "boolean"},
         budget={"type": "integer", "minimum": 1},
         width={"type": "integer", "minimum": 128},
         tile={"type": "integer", "minimum": 8},
@@ -56,6 +73,7 @@ class MatteStability(AnalysisCheck):
         p["width"] = DEFAULTS["width"][ctx.quality]
         p.update({k: v for k, v in (ctx.params or {}).items() if v is not None})
         p["thresholds"] = {**THRESHOLDS, **(ctx.params or {}).get("thresholds", {})}
+        p["kind_severity"] = {**KIND_SEVERITY, **(ctx.params or {}).get("kind_severity", {})}
         if p["matte_out"] is not None and not str(p["matte_out"]).strip():
             raise ConfigError("matte_out must be a folder path")
         return p
@@ -84,6 +102,7 @@ class MatteStability(AnalysisCheck):
             ww = min(p["width"], W)
             cfg = flicker.FlickerCfg(max_run=p["max_run"], tile=p["tile"], scale=W / ww,
                                      max_period=p["max_period"], thresholds=p["thresholds"],
+                                     max_hold=p["max_hold"],
                                      keep_pixels=bool(p["matte_out"]))
             # segments: consecutive render frames with a matte frame, no cut between
             segs, cur = [], []
@@ -102,7 +121,7 @@ class MatteStability(AnalysisCheck):
             def read(i, kmap=kmap, msrc=msrc, m=m, ww=ww):
                 a = msrc.read(kmap[i], channels=(m.channel,), width=ww)[..., 0]
                 return np.clip(np.nan_to_num(a), 0.0, 1.0).astype(np.float32)
-            regions, series, pumping = [], {}, []
+            regions, series, pumping, holds = [], {}, [], []
             for s in segs:
                 if len(s) < 3:
                     continue
@@ -110,8 +129,19 @@ class MatteStability(AnalysisCheck):
                 regions += res["regions"]
                 series.update(res["series"])
                 pumping += res["pumping"]
-            log.info("matte %d: %d segment(s), %d frames, %d raw region(s), %d pumping window(s)",
-                     idx + 1, len(segs), len(series), len(regions), len(pumping))
+                holds += res["holds"]
+            in_render = []
+            for h in holds:
+                h["render"] = self._render_holds(frames, h) if p["hold_render"] else "not read"
+                if h["render"] == "holds":
+                    in_render.append(h)
+            holds = [h for h in holds if h["render"] != "holds"]
+            holds.sort(key=lambda h: -h["expected_pct"])
+            holds_over = holds[p["budget"]:]
+            holds = holds[:p["budget"]]
+            log.info("matte %d: %d segment(s), %d frames, %d raw region(s), %d pumping window(s), "
+                     "%d hold(s) (+%d also in the render)", idx + 1, len(segs), len(series),
+                     len(regions), len(pumping), len(holds) + len(holds_over), len(in_render))
 
             # pumping absorbs the global events inside its range (one finding, not one per peak)
             absorbed = 0
@@ -160,23 +190,57 @@ class MatteStability(AnalysisCheck):
                                   "peak_share": ev["share"],
                                   "absorbed_global_frames": ev["absorbed_global_frames"]}, **info}
                 out.append(Candidate(self.id, 0, ev["first"], ev["last"], ev["amplitude"], [e]))
+            for rank, h in enumerate(holds, 1):
+                mf = [first_num + h["first"] - off, first_num + h["last"] - off]
+                e = {"kind": "hold", "bbox": h["bbox"], "score": h["expected_pct"], "rank": rank,
+                     "frames_hit": h["run"], "best_frame": h["first"], "matte_frames": mf,
+                     "features": {"run_frames": h["run"],
+                                  "held_matte_frame": first_num + h["held"] - off,
+                                  "expected_px": h["expected_px"], "after_px": h["after_px"],
+                                  "direction_cos": h["direction_cos"],
+                                  "change_ratio": h["change_ratio"], "render": h["render"]},
+                     **info}
+                out.append(Candidate(self.id, 0, h["first"], h["last"], h["expected_pct"], [e]))
             if over:
                 out.append(Candidate(self.id, 0, min(t.first for t in over), max(t.last for t in over),
-                                     0.0, [{"kind": "over_budget", "count": len(over), **info}]))
+                                     0.0, [{"kind": "over_budget", "count": len(over),
+                                            "what": "flicker track", **info}]))
+            if holds_over:
+                out.append(Candidate(self.id, 0, min(h["first"] for h in holds_over),
+                                     max(h["last"] for h in holds_over), 0.0,
+                                     [{"kind": "over_budget", "count": len(holds_over),
+                                       "what": "hold", **info}]))
             fr = sorted(series)
             ser = {"frames": fr}
-            for key in ("coverage", "mean", "soft", "ratio", "soft_jitter"):
+            for key in ("coverage", "mean", "soft", "ratio", "soft_jitter", "change"):
                 ser[key] = [series[i].get(key) for i in fr]
             gs = [abs(series[i]["g"]) for i in fr if series[i].get("g") is not None]
             sj = [series[i]["soft_jitter"] for i in fr if series[i].get("soft_jitter") is not None]
             out.append(Candidate(self.id, 0, fr[0] if fr else start, fr[-1] if fr else start, 0.0, [{
                 "kind": "summary", "frames_analysed": len(fr), "segments": len(segs),
-                "findings": len(kept) + len(pumping), "absorbed_global_frames": absorbed,
+                "findings": len(kept) + len(pumping) + len(holds) + len(holds_over),
+                "absorbed_global_frames": absorbed,
+                "holds_in_render": [[first_num + h["first"] - off, first_num + h["last"] - off]
+                                    for h in in_render],
                 "global_change_pct_median": round(100 * float(np.median(gs)), 3) if gs else None,
                 "global_change_pct_max": round(100 * float(np.max(gs)), 3) if gs else None,
                 "soft_jitter_pct_median": round(100 * float(np.median(sj)), 3) if sj else None,
                 "series": ser, **info}]))
         return out
+
+    @staticmethod
+    def _render_holds(frames, h):
+        """Does the RENDER repeat its frame over the matte's hold too (then the matte follows the
+        picture, e.g. a plate that holds)? Frames before .. after read RENDER_WIDTH wide (box),
+        luminance compressed; the same run test as on the matte with RENDER_HOLD_RATIO.
+        -> "holds" | "moves" | "still" (no change at all) | "not read" (a frame missing)."""
+        from .comp import flicker
+        idx = list(range(h["before"], h["after"] + 1))
+        try:
+            lum = [flicker.picture_lum(frames.read(i, width=RENDER_WIDTH)[..., :3]) for i in idx]
+        except Exception:                               # FrameMissing, decode error
+            return "not read"
+        return flicker.render_state(lum, h["run"], RENDER_HOLD_RATIO)
 
     @staticmethod
     def _red_matte(folder, idx, kept, series, read, cfg, W, H, first_num, n_mattes):
@@ -202,6 +266,7 @@ class MatteStability(AnalysisCheck):
                              first_num, name=name)
 
     def evaluate(self, ctx, candidates):
+        ksev = self.settings(ctx)["kind_severity"]
         out = []
         for c in candidates:
             e = c.evidence[0]
@@ -209,6 +274,8 @@ class MatteStability(AnalysisCheck):
             kw = dict(frame_start=c.frame_start, frame_end=c.frame_end, stream=0, candidate=c,
                       evidence=c.evidence)
             kind = e["kind"]
+            k = kind[len("flicker_"):] if kind.startswith("flicker_") else kind
+            sev = Severity.parse(ksev[k]) if k in ksev else None
             if kind == "summary":
                 n = e["findings"]
                 msg = (f"{who}: {e['frames_analysed']} frame(s) in {e['segments']} segment(s) "
@@ -216,10 +283,13 @@ class MatteStability(AnalysisCheck):
                        f"{e['global_change_pct_max']} %, median soft-area jitter "
                        f"{e['soft_jitter_pct_median']} %; " if e["frames_analysed"] else
                        f"{who}: no run of 3 frames with a matte to analyse; ")
-                msg += "no flicker found" if not n else f"{n} flicker finding(s)"
+                msg += "no flicker or hold found" if not n else f"{n} finding(s)"
+                if e["holds_in_render"]:
+                    msg += (f"; {len(e['holds_in_render'])} matte hold(s) the render also has "
+                            f"(not reported)")
                 out.append(ctx.finding(msg, Severity.PASS if not n else Severity.INFO, **kw))
             elif kind == "over_budget":
-                out.append(ctx.finding(f"{who}: {e['count']} more flicker track(s) beyond the "
+                out.append(ctx.finding(f"{who}: {e['count']} more {e['what']}(s) beyond the "
                                        f"budget (raise `budget` or `thresholds`)",
                                        Severity.INFO, **kw))
             else:
@@ -227,6 +297,15 @@ class MatteStability(AnalysisCheck):
                 f = e["features"]
                 m0, m1 = e["matte_frames"]
                 where = f"matte frames {m0}-{m1}" if m1 != m0 else f"matte frame {m0}"
+                if kind == "hold":
+                    held = f["held_matte_frame"]
+                    what = (f"matte hold: {f['run_frames']} frame(s) repeat matte frame {held} "
+                            f"while the matte moves {f['expected_px']} px/frame before and "
+                            f"{f['after_px']} px/frame after (render: {f['render']})")
+                    out.append(ctx.finding(
+                        f"{who}: check: {what} at x {x}, y {y} ({w}x{h} px), {where}, score "
+                        f"{e['score']}", sev, **kw))
+                    continue
                 if kind == "flicker_pumping":
                     what = (f"opacity pumping, period {f['period_frames']} frames, amplitude "
                             f"{f['amplitude_pct']} %")
@@ -239,7 +318,7 @@ class MatteStability(AnalysisCheck):
                     what = f"semi-transparent flicker of {e['score']} % alpha"
                 out.append(ctx.finding(
                     f"{who}: check: {what} at x {x}, y {y} ({w}x{h} px), {where}, score "
-                    f"{e['score']} ({e['frames_hit']} frame(s))", **kw))
+                    f"{e['score']} ({e['frames_hit']} frame(s))", sev, **kw))
         return out
 
 

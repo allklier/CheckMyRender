@@ -4,8 +4,12 @@ Clean mattes: synthetic scenes (tests/comp/matte_synth.py at 1920x1080: moving s
 motion blur and a hair-like fringe, entering, fade, fast accelerating move, cut, non-rigid sway,
 static) and luminance keys of the cleared stock plates (tests/comp/surrogate.PLATES; real motion,
 large soft areas). Planted flicker on copies (global dip/spike, local 1-3 frame dips, soft noise,
-pumping). Reports per kind: detection, false tracks per clean frame (each control), margins and
-the smallest amounts found (sweep).
+pumping) and planted holds (1-3 repeated frames, exact or near). Reports per kind: detection,
+false tracks per clean frame (each control), margins and the smallest amounts found (sweep).
+Holds are reported before and after the render test; the "render" of a control is a proxy kept
+next to its matte (synthetic: the clean matte itself; keys: the plate's RGB mean, both box-reduced
+to the check's RENDER_WIDTH and compressed with flicker.picture_lum), so a hold that is in the
+plate (the city clip repeats every 5th frame) is told apart as in the check.
 
     PYTHONNOUSERSITE=1 PYTHONPATH=src heavy <tier env>/bin/python tests/comp/validate_flicker.py \
         CACHE [--width 1024] [--frames 48] [--json OUT] [--sweep] [--runtime-4k]
@@ -49,19 +53,28 @@ def keyed_matte(name, n):
         rd = decode.FrameReader(info, width=None, hwaccel="none", start=first, count=n)
         it = (fr for b in rd.batches(4) for fr in b)
     lo = hi = None
+    render = []
     for fr in it:
         fr = np.asarray(fr[y0:y0 + H, x0:x0 + W, :3], np.float32)
         if transfer == "slog3":
             fr = sg.slog3_to_linear(fr)
         elif transfer == "bt1886":
             fr = sg.bt1886_to_linear(fr)
+        render.append(_render_proxy(fr))
         L = np.log2(np.maximum(fr @ np.array([0.2126, 0.7152, 0.0722], np.float32), 2 ** -9))
         L = cv2.GaussianBlur(L, (0, 0), 2.0)
         if lo is None:
             lo, hi = np.percentile(L, [55, 75])
         t = np.clip((L - lo) / (hi - lo), 0, 1)
         frames.append((t * t * (3 - 2 * t)).astype(np.float32))
-    return frames
+    return frames, render
+
+
+def _render_proxy(rgb):
+    from cmr.checks.inputs_stability import RENDER_WIDTH
+    if rgb.ndim == 2:
+        rgb = rgb[..., None]
+    return flicker.picture_lum(_shrink(np.ascontiguousarray(rgb, np.float32), RENDER_WIDTH))
 
 
 def clean_set(cache, n, plates=True):
@@ -75,14 +88,19 @@ def clean_set(cache, n, plates=True):
     for name, (src, k, s) in names:
         f = cache / f"{name}_{n}.npy"
         meta_f = cache / f"{name}_{n}.json"
-        if not f.exists():
+        rf = cache / f"{name}_{n}_render.npy"
+        if not f.exists() or not rf.exists():
             if src == "syn":
                 al, meta = ms.scene(k, n=n, size=(W, H), seed=s)
+                rend = [_render_proxy(a) for a in al]
             else:
-                al, meta = keyed_matte(k, n), {"cuts": [], "kind": "key_" + k}
+                (al, rend), meta = keyed_matte(k, n), {"cuts": [], "kind": "key_" + k}
             np.save(f, np.stack(al).astype(np.float16))
+            np.save(rf, np.stack(rend).astype(np.float32))
             meta_f.write_text(json.dumps({"cuts": meta["cuts"], "kind": meta["kind"]}))
-        out[name] = (np.load(f).astype(np.float32), json.loads(meta_f.read_text()))
+        meta = json.loads(meta_f.read_text())
+        meta["render"] = np.load(rf)
+        out[name] = (np.load(f).astype(np.float32), meta)
     return out
 
 
@@ -97,13 +115,24 @@ def analyse(alphas, cuts, width, cfg_extra=None):
             cur = []
         cur.append(i)
     segs.append(cur)
-    regs, pump = [], []
+    regs, pump, holds = [], [], []
     t0 = time.time()
     for s in segs:
         r = flicker.analyse_segment(s, lambda f: small[f], cfg)
         regs += r["regions"]
         pump += r["pumping"]
-    return regs, pump, time.time() - t0
+        holds += r["holds"]
+    return regs, pump, holds, time.time() - t0
+
+
+def render_split(holds, render):
+    """(holds the render does not have, holds it has too), as the check's render test."""
+    from cmr.checks.inputs_stability import RENDER_HOLD_RATIO
+    keep, inr = [], []
+    for h in holds:
+        lums = [render[i] for i in range(h["before"], h["after"] + 1)]
+        (inr if flicker.render_state(lums, h["run"], RENDER_HOLD_RATIO) == "holds" else keep).append(h)
+    return keep, inr
 
 
 def tracks(regs, kind, thr, cuts):
@@ -161,7 +190,8 @@ def main():
     best_clean = {}
     secs, nfr = 0.0, 0
     for name, (al, meta) in clean.items():
-        regs, pump, t = analyse(al, meta["cuts"], args.width)
+        regs, pump, holds, t = analyse(al, meta["cuts"], args.width)
+        keep, inr = render_split(holds, meta["render"])
         secs, nfr = secs + t, nfr + len(al)
         row = {"frames": len(al)}
         for kind in ("global", "local", "soft"):
@@ -173,24 +203,35 @@ def main():
         row["pumping"] = {"events": sum(p["amplitude"] >= thr["pumping"] for p in pump),
                           "best": round(max((p["amplitude"] for p in pump), default=0.0), 2)}
         best_clean[(name, "pumping")] = row["pumping"]["best"]
+        row["hold"] = {"matte_only": len(holds), "reported": len(keep), "in_render": len(inr),
+                       "best_px": round(max((h["expected_px"] for h in keep), default=0.0), 2),
+                       "runs": [[h["first"], h["last"], h["expected_px"], h["change_ratio"]]
+                                for h in holds]}
         out["clean"][name] = row
         print("CLEAN", name, json.dumps(row), f"{t / len(al):.3f} s/frame", flush=True)
     bases = [k for k in clean if k.startswith(("syn_move", "syn_sway", "syn_fast", "key_"))]
     kmap = {"global": "global", "spike": "global", "local": "local", "soft": "soft", "pumping": "pumping"}
     for name in bases:
         al, meta = clean[name]
-        for defect in ("global", "spike", "local", "soft", "pumping"):
+        for defect in ("global", "spike", "local", "soft", "pumping", "hold", "near_hold"):
             for seed in (1, 2):
                 try:
                     pa, truth, info = ms.plant(list(al), defect, seed=seed * 7 + len(name))
                 except ValueError as e:
                     print("SKIP", name, defect, e)
                     continue
-                regs, pump, _t = analyse(pa, meta["cuts"], args.width)
-                found, best = judge(defect, regs, pump, truth, info, thr)
-                margin = round(best - best_clean[(name, kmap[defect])], 2)
+                regs, pump, holds, _t = analyse(pa, meta["cuts"], args.width)
+                if defect in ("hold", "near_hold"):
+                    keep, _inr = render_split(holds, meta["render"])
+                    hit = [h for h in keep if set(range(h["first"], h["last"] + 1)) & set(truth)]
+                    found, best = bool(hit), max((h["expected_px"] for h in hit), default=0.0)
+                    margin = None
+                else:
+                    found, best = judge(defect, regs, pump, truth, info, thr)
+                    margin = round(best - best_clean[(name, kmap[defect])], 2)
                 row = {"base": name, "defect": defect, "seed": seed, "info": info, "found": bool(found),
                        "score": round(best, 2), "margin_vs_clean": margin,
+                       "holds_reported": len(render_split(holds, meta["render"])[0]),
                        "other_kinds": sorted({r.features["kind"] for r in regs
                                               if r.score >= thr[r.features["kind"]]})}
                 out["planted"].append(row)
@@ -210,7 +251,7 @@ def main():
                                                            run=run, **extra)
                             except ValueError:
                                 continue
-                            regs, pump, _t = analyse(pa, meta["cuts"], args.width)
+                            regs, pump, _h, _t = analyse(pa, meta["cuts"], args.width)
                             found, best = judge(defect, regs, pump, truth, info, thr)
                             row = {"base": name, "defect": defect, "amount": amt, **extra,
                                    "run": run, "found": bool(found), "score": round(best, 2)}

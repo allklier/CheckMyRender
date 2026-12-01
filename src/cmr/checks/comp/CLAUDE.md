@@ -341,6 +341,62 @@ SKIPPED without mattes), over the render's PROGRAM range, frames paired by `Matt
   2^amp - 1) >= threshold and the peak (+- 1 bin) holds >= 40 % of the residual power; windows
   with the same period (+-25 %) merge. Global findings inside a pumping range are absorbed into
   it (`absorbed_global_frames`). Not painted in the red matte.
+- **hold** (built 2026-12-01; user: a timing defect, its own kind, WARN unless it gives many
+  false positives): per consecutive pair the SHAPE change `pair_change` = mean |a_t - k a_t-1|
+  over pixels where either is > 0.05 (k = `level_ratio`: an opacity change or fade is divided
+  out), on the pre-blurred working copies (series key `change`). `hold_candidates`: a run of
+  pairs s..s+k-1 (k <= `max_hold` 4) whose change is < `hold_ratio` (0.2) x the reference =
+  the smaller change of the pairs just before and after it (both >= `hold_min_change` 0.002
+  alpha), capped by the 75th percentile of the pairs within `hold_window` (8) on either side
+  (a 3-frame local dip next to normal motion inflated both neighbours and read as a 2-frame hold
+  without the cap: 2 false holds in 20 local plants, 0 with it); maximal by construction
+  (inside a longer run a neighbour pair is small); needs frame s-2 and s+k in the segment. Then `hold_motion` re-reads the 4 frames s-2, s-1 (held), s+k-1, s+k: DIS flow of the
+  held frame back to s-2 (velocity before) and of the last repeat to s+k (velocity after), on
+  the held frame's soft/edge pixels (0.05..0.95, else its support): 90th percentile of the
+  speed before AND after >= threshold `hold` (0.1 % of the matte width per frame; 1.9 px at
+  1920, 4.1 px at 4096; the median missed a moving element among mostly still key edges) and
+  median cosine over the pixels moving >= that both times >= `hold_min_cos` 0.5 (a reversal
+  has a still pair at its turning point). Score = expected motion in percent of the width. A still matte or still element is
+  never a hold (no motion before/after). **Render test** (`hold_render`, default true): the
+  render frames s-2..s+k are read 512 px wide (box) and compressed v / (1 + |v|) of the RGB
+  mean (`picture_lum`); the same run test on the render's own changes with ratio 0.5
+  (`render_state`): `holds` = the picture repeats too (a plate that holds frames): the matte
+  follows it, no finding, listed in the summary (`holds_in_render`, matte frame ranges);
+  `moves` / `still` (no render change at all) / `not read` (missing frame, or
+  `hold_render: false`) are reported in the finding's `features.render`. Holds are ranked by
+  score and capped at `budget` per matte (INFO over_budget, `what: hold`). Not painted in the
+  red matte. A hold also leaves its mark on the flicker kinds: the catch-up frame after the run
+  typically shows `soft` (synthetic plants) because the anchors then differ by two steps.
+- **Hold validation** (2026-12-01, `validate_flicker.py CACHE --width 1024`, same 17 clean
+  controls and 10 bases as above, 48 frames; planted `hold` = 1-3 exact repeats and `near_hold`
+  = the same with 0.5 % alpha noise and a 1 % opacity change, 2 seeds each; "render" proxy:
+  synthetic = the clean matte, keys = the unaltered plate):
+
+  | set | holds (matte alone) | reported after the render test |
+  |---|---|---|
+  | 13 synthetic clean | 0 | 0 |
+  | key farm / woman / plate7 clean | 0 | 0 |
+  | key city clean | 2 (frames 38-41, 43-46; the clip is speed-ramped: 4 near-identical frames then a jump, the plate itself) | 0 (both "holds" in the render) |
+  | 100 flicker plants (global/spike/local/soft/pumping) | 0 | 0 |
+  | planted holds, synthetic move/fast/sway (24) | 24 | 24 (expected motion 3-70 px) |
+  | planted holds, keys (16) | candidate on all 8 exact plants (checked) | 3 (city 1 exact; plate7 1 exact + 1 near) |
+
+  Key misses are the direction gate, by design: on the farm and woman keys the moving key edges
+  have no coherent motion (flowers, foliage, small walker; mean edge flow 0.1-0.2 px, the
+  pixels above threshold point randomly: median cosine -0.8..-0.96 also between CLEAN
+  consecutive frames), the city misses sit in the plate's own still stretch (no motion before
+  the run), plate7 [15,16] cosine -0.27. So: a hold is found where the matte moves coherently
+  (an element, a pan); a matte of jittering texture is not judged. Every planted hold also gives
+  a `soft` region at the catch-up frame. Without the render test the city clip would give 2
+  WARN holds (real in the plate). Default WARN kept (0 false holds on every clean control and
+  flicker plant). Runtime: + ~6 ms/frame at width 1024 (pair change; clean set 0.165 -> 0.172
+  s/frame) + per candidate 4 matte re-reads and 2 DIS flows (~0.6 s at 4K fast) + run + 3 render
+  frames read 512 px wide (~0.38 s each for a 4096x2304 RGB half EXR: ~1.5 s for a 1-frame
+  hold); candidates are rare (0-2 per 48 frames here).
+- **Severity per kind** (user 2026-12-01): `kind_severity` {global, local, soft, pumping, hold}
+  -> info | warn | fail (strict schema); default `{soft: info}` (soft is INFO until real ML
+  mattes are measured); a kind not listed takes the check's severity (WARN). Summary and
+  over_budget stay PASS/INFO.
 - **Findings** (per matte): regions -> `core.link_tracks` per kind (step 1, cuts) -> `core.select`
   per kind and shot (`budget` 10); one WARN per track: message names the kind, size, matte frame
   numbers; frames = RENDER file frames (timecode = the render's); evidence[0] `{kind:
@@ -354,9 +410,12 @@ SKIPPED without mattes), over the render's PROGRAM range, frames paired by `Matt
   a < 0.95 share), ratio (to the previous frame), soft_jitter}`. Waivers: category waivers with
   a region (`waivers.media_kind` treats the check as a picture check; per-finding fingerprints
   would be of the render, and sequences cannot be fingerprinted yet).
-- **Params**: `thresholds {global 2.0, local 6.0, soft 5.0, pumping 1.5}` (percent; partial dicts
-  merge), `budget` 10, `width` (2048 high / 1024 fast), `tile` 64, `max_run` 3, `max_period` 24,
-  `use_cuts`, `matte_out`. Quality: flicker is a frame-to-frame event, so BOTH modes read every
+- **Params**: `thresholds {global 2.0, local 6.0, soft 5.0, pumping 1.5, hold 0.1}` (percent;
+  partial dicts merge), `kind_severity` ({soft: info}), `budget` 10, `width` (2048 high / 1024
+  fast), `tile` 64, `max_run` 3, `max_period` 24, `max_hold` 4, `hold_render` (true),
+  `use_cuts`, `matte_out`. Hold evidence: `{kind: hold, bbox (held frame's support), score,
+  matte_frames, features {run_frames, held_matte_frame, expected_px, after_px, direction_cos,
+  change_ratio, render}}`. Quality: flicker is a frame-to-frame event, so BOTH modes read every
   frame (sampling frames would turn a 1-frame dip into an unseen one); fast halves the working
   width.
 - **Validation** (2026-12-01, `tests/comp/validate_flicker.py CACHE --width 1024 --sweep`;
@@ -407,5 +466,9 @@ SKIPPED without mattes), over the render's PROGRAM range, frames paired by `Matt
   red matte. Real ML mattes: UNVERIFIED (thresholds need a real job).
 - Tests: tests/comp/test_matte_stability.py (smoke: clean static/move/enter/fade/cut/sway give
   nothing; a 1-frame 10 % global dip found on its frame; a 2-frame local dip found as one run with
-  the right box; soft noise and pumping found; nothing across a cut; slow: `cmr check` end to end
-  with offset, matte gap, red matte, report fields; category region waiver).
+  the right box; soft noise and pumping found; nothing across a cut; no hold on clean static /
+  move / enter / fade / fast / sway; exact 1- and 3-frame and near (noise 0.005) 2-frame holds
+  found with run, held frame and motion; a still matte and a motion reversal are not holds; the
+  render-state test; strict `kind_severity` schema; slow: `cmr check` end to end with offset,
+  matte gap, red matte, report fields; category region waiver; two mattes: hold WARN with
+  `render: moves`, soft INFO by default and WARN with `kind_severity: {soft: warn}`).
