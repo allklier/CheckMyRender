@@ -13,7 +13,11 @@ if they differ -> FAIL "wrong slate or renamed file", and the other fields are s
 against the row selected from the actual filename. AD-ID in the row, the filename and on the
 slate must agree. A field is checked only when its expectation resolves to a value; "<empty>"
 = must be empty. Low-confidence reads that decide a mismatch are UNCERTAIN (profile
-`uncertain_severity`), matches only under confusable classes are INFO (`confusable_severity`).
+`uncertain_severity`), matches only under confusable classes (incl. narrow zeros read as O or
+doubled, compare.zero_variants; also for `expect_regex` fields) are `confusable_severity`;
+both default to INFO "check by eye" (D27 addendum 2): only a CONFIDENT mismatch fails.
+Evidence of a re-read field (reader.reread_fields) names the read used (`read`: page|reread)
+and the other read (`other_read`: {source, text, conf}).
 """
 from __future__ import annotations
 
@@ -113,9 +117,15 @@ class SlateContent(SlateCheck):
 
     def _compare_regex(self, ctx, sr, field, expr, pat, read):
         text, thr = read.text, self.p(ctx, "min_confidence")
-        ev = {"evidence": {"confidence": read.min_conf, "expected": pat}}
-        if compare_regex(pat, text).status == "match":
+        ev = {"evidence": {"confidence": read.min_conf, "expected": pat, **read_evidence(read)}}
+        res = compare_regex(pat, text)
+        if res.status == "match":
             return []
+        if res.status == "confusable":
+            return [self.finding(ctx, sr, f"slate {field} {text!r} matches the expected form "
+                                 f"{expr!r} only with O read as 0 (positions {res.positions}; "
+                                 "a narrow zero reads as O); check by eye", field, text,
+                                 self.sev(ctx, "confusable_severity"), expected=pat, actual=text, **ev)]
         if read.uncertain(thr):
             return [self.finding(ctx, sr, f"slate {field}: uncertain read {text!r} (confidence "
                                  f"{read.min_conf} < {thr}) does not match {expr!r}; check by eye",
@@ -138,7 +148,7 @@ class SlateContent(SlateCheck):
 
     def _compare(self, ctx, sr, tpl, field, exp, read):
         text, ftype, thr = read.text, tpl.type(field), self.p(ctx, "min_confidence")
-        ev = {"evidence": {"confidence": read.min_conf, "expected": exp}}
+        ev = {"evidence": {"confidence": read.min_conf, "expected": exp, **read_evidence(read)}}
         if exp == dl.EMPTY:
             if text:
                 return [self.finding(ctx, sr, f"slate {field} must be empty, reads {text!r}", field,
@@ -153,7 +163,8 @@ class SlateContent(SlateCheck):
         if res.status == "confusable":
             return [self.finding(ctx, sr, f"slate {field} {text!r} matches {exp!r} only under "
                                  f"confusable characters (positions {res.positions}; 0/O, 1/I/l, "
-                                 f"5/S, 2/Z, 8/B look alike)", field, text,
+                                 f"5/S, 2/Z, 8/B look alike; a narrow zero reads as O or OO); "
+                                 "check by eye", field, text,
                                  self.sev(ctx, "confusable_severity"), expected=exp, actual=text, **ev)]
         if read.uncertain(thr):
             return [self.finding(ctx, sr, f"slate {field}: uncertain read {text!r} (confidence "
@@ -204,6 +215,13 @@ class SlateContent(SlateCheck):
                     return [self.finding(ctx, sr, f"slate {name} {text!r}, deliverables row date {want!r}",
                                          name, text, sev, expected=want, actual=text)]
         return []
+
+
+def read_evidence(read) -> dict:
+    """Which read decided (page or re-read) and the other one, for a re-read field."""
+    if read.alt is None:
+        return {}
+    return {"read": read.source, "other_read": dict(read.alt)}
 
 
 def media_tokens(ctx) -> dict:

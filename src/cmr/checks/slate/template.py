@@ -22,6 +22,12 @@ must be empty). `expect_regex` instead: a regular expression the read must fullm
 `{ns.key}` tokens rendered as escaped literals, e.g. `"{job.shot}_v{file.version}_[a-z]{2,3}"`
 (a job `slate.expect` value for the field replaces it with a plain expectation). `type`: text
 (default), title, id, duration, date, audio, integer (see compare.py).
+`reread` (D27 addendum 2): the field's value box is OCR'd a second time on its own, scaled to a
+fixed text height, as one line with a character whitelist (`charset`; reader.reread_fields);
+default true for `id`, `integer` and `expect_regex` fields, false otherwise (`reread: true` on
+e.g. a `title` shot name). `charset` default: integer = digits, `/`, `v`; others = ASCII
+letters, digits, `_`, `-` (no `.`: with a condensed font `_` was read as `.`; add it with
+`charset` when a value has one). The space is always allowed.
 """
 from __future__ import annotations
 
@@ -36,6 +42,8 @@ from cmr.textnorm import nfc
 from .compare import DATE_FORMATS, TYPES
 
 LAYOUTS = ("aligned", "label_colon")
+_LETTERS = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+CHARSETS = {"integer": "0123456789/vV", "default": _LETTERS + "0123456789_-"}
 COLOUR_BARS = ["white", "yellow", "cyan", "green", "magenta", "red", "blue", "black"]
 _FRAC = {"type": "number", "minimum": 0, "maximum": 1}
 _BOX = {"type": "object", "additionalProperties": False,
@@ -60,6 +68,11 @@ SCHEMA = {
                            "optional": {"type": "boolean"},
                            "line": {"type": "integer", "minimum": 1},
                            "expect": {"type": ["string", "number", "null"]},
+                           # D27 addendum 2: re-read the value box enlarged/reduced with a
+                           # character whitelist (default on for id, integer and
+                           # expect_regex fields), and the whitelist (default by type)
+                           "reread": {"type": "boolean"},
+                           "charset": {"type": "string", "minLength": 1},
                            "expect_regex": {"type": "string", "minLength": 1}}}},
         "countdown": _BOX,
         "ignore_regions": {"type": "array", "items": _BOX},
@@ -107,6 +120,18 @@ class Template:
 
     def type(self, name: str) -> str:
         return self.fields.get(name, {}).get("type", "text")
+
+    def reread_charset(self, name: str) -> str | None:
+        """The re-read whitelist of a field (space included), or None when the field is not
+        re-read (template `reread`, default on for id/integer/expect_regex fields)."""
+        f = self.fields.get(name) or {}
+        on = f.get("reread")
+        if on is None:
+            on = f.get("type") in ("id", "integer") or bool(f.get("expect_regex"))
+        if not on:
+            return None
+        cs = f.get("charset") or CHARSETS.get(f.get("type"), CHARSETS["default"])
+        return cs if " " in cs else cs + " "
 
     def regexes(self, overrides: dict | None) -> dict:
         """Field -> `expect_regex` pattern (unrendered), unless the job's `slate.expect` sets

@@ -17,11 +17,21 @@ EXR sequences (D27 addendum): the slate frame's file is decoded and converted fr
 working space to a display-referred 8-bit gray PNG (display.py); no seeking.
 Template `ignore_regions` are painted black in the OCR image (pixel_boxes; movie: ffmpeg
 `drawbox ... t=fill`), and words centred in them or in the `countdown` box are dropped.
+Re-read (D27 addendum 2, reread_fields): fields the template marks (`reread`; default id,
+integer and expect_regex fields) are OCR'd a second time from their value box in the same
+OCR image: cropped with a margin, scaled so the text is `reread_height` px high, one line
+(`--psm 7`) with the field's character whitelist. The re-read is USED whenever it read text,
+unless it is below `min_confidence` while the page read is not (the other read is kept in
+`FieldRead.alt` for the evidence; an empty or failed re-read keeps the page read). Picking the more confident of the two was measured and rejected: the page
+read is often confidently wrong on condensed fonts (slate CLAUDE.md "Narrow zeros": 191/200
+vs 199/200 exact). The page read at 4K doubles zeros in `_v00N`; the re-read at a normalised
+height fixes it, while enlarging the text made reads WORSE.
 """
 from __future__ import annotations
 
 import logging
 import math
+import re
 import statistics
 import tempfile
 import time
@@ -66,6 +76,59 @@ def pixel_boxes(regions: list[dict], width, height) -> list[tuple[int, int, int,
         if x1 > x0 and y1 > y0:
             out.append((x0, y0, min(width, x1) - x0, min(height, y1) - y0))
     return out
+
+
+REREAD_PAD = 0.6            # crop margin around the value box, x the box height
+REREAD_HEIGHT = 36          # default text height (px) of the re-read crop (measured: slate CLAUDE.md)
+
+
+def reread_fields(img: Path, fields: dict, tpl: Template, binary: str, params: dict,
+                  ffmpeg_bin: str, size: tuple[int, int], frame: int) -> None:
+    """Re-read the template's reread fields of one frame (module doc) in place: the re-read
+    becomes the field's read, the page read its `alt` (except an uncertain re-read against a
+    confident page read). A failing re-read (ffmpeg/tesseract
+    error, nothing read) keeps the page read (logged)."""
+    if not params.get("reread", True):
+        return
+    target = params.get("reread_height", REREAD_HEIGHT)
+    w_img, h_img = size
+    for k, (name, fr) in enumerate(fields.items()):
+        cs = tpl.reread_charset(name)
+        if cs is None or fr.box is None:
+            continue
+        x0, y0, x1, y1 = fr.box
+        pad = int(REREAD_PAD * (y1 - y0))
+        cx0, cy0 = max(0, x0 - pad), max(0, y0 - pad)
+        cx1, cy1 = min(w_img or x1 + pad, x1 + pad), min(h_img or y1 + pad, y1 + pad)
+        scale = target / max(1, y1 - y0)
+        out = img.with_name(f"{img.stem}_reread{k}_{re.sub(r'[^A-Za-z0-9]', '', name)}.png")
+        try:
+            ffmpeg(["-y", "-i", str(img), "-vf",
+                    f"crop={cx1 - cx0}:{cy1 - cy0}:{cx0}:{cy0},"
+                    f"scale=trunc(iw*{scale:.4f}/2)*2:-2:flags=lanczos",
+                    "-pix_fmt", "gray", str(out)], ffmpeg_bin)
+            words = ocr.run(str(out), binary, 7, params.get("lang", "eng"),
+                            params.get("ocr_timeout", 60), whitelist=cs)
+        except (RuntimeError, OSError, ocr.OCRUnavailable) as e:
+            LOG.warning("frame %d %s: re-read failed, page read kept: %s", frame, name, e)
+            continue
+        if not words:
+            LOG.info("frame %d %s: re-read found no text, page read kept", frame, name)
+            continue
+        text = " ".join(w.text for w in words)
+        conf = min(w.conf for w in words)
+        page = {"source": "page", "text": fr.text, "conf": fr.min_conf}
+        thr = params.get("min_confidence", 60)
+        if conf < thr <= (fr.min_conf if fr.min_conf is not None else -1):
+            fr.alt = {"source": "reread", "text": text, "conf": conf}
+            LOG.info("frame %d %s: re-read uncertain (conf %.0f < %s), confident page read kept",
+                     frame, name, conf, thr)
+            continue
+        fr.text, fr.words, fr.source, fr.alt = text, [(w.text, w.conf) for w in words], "reread", page
+        LOG.info("frame %d %s: re-read x%.2f conf %.0f (page %s); %s", frame, name, scale,
+                 conf, page["conf"],
+                 "same text" if text == page["text"] else
+                 f"differs: page {log.redact('text', page['text'])} re-read {log.redact('text', text)}")
 
 
 def seek_args(frame: int, fps: Fraction) -> list[str]:
@@ -129,7 +192,9 @@ def read(ctx, tpl: Template, params: dict) -> SlateRead:
     ws = display.working_space(ctx.spec)[0] if seq is not None else None
     key = (str(path.resolve()), st.st_size, st.st_mtime_ns, tuple(frames), binary,
            params.get("psm", 3), params.get("lang", "eng"), tpl.path, tpl.layout, repr(tpl.countdown),
-           repr(tpl.ignore_regions), repr(sorted(tpl.alias.items())), ws)
+           repr(tpl.ignore_regions), repr(sorted(tpl.alias.items())), ws,
+           params.get("reread", True), params.get("reread_height", REREAD_HEIGHT),
+           repr(sorted((n, tpl.reread_charset(n)) for n in tpl.fields)))
     if key in _CACHE:
         LOG.debug("slate read from cache (%s)", ctx.check_id)
         return _CACHE[key]
@@ -157,6 +222,8 @@ def read(ctx, tpl: Template, params: dict) -> SlateRead:
                 words = ocr.drop_region(words, box, v.get("width"), v.get("height"))
             out.words.append(words)
             out.reads.append(ocr.pair(words, tpl))
+            reread_fields(img, out.reads[-1], tpl, binary, params, ctx.ffmpeg_bin or "ffmpeg",
+                          (v.get("width"), v.get("height")), f)
             _log_read(f, words, out.reads[-1], tpl, params.get("min_confidence", 60))
     LOG.info("phase slate OCR: %.3f s", time.monotonic() - t0)
     if len(_CACHE) >= _CACHE_MAX:

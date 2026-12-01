@@ -462,7 +462,11 @@ def cmd_shots(a) -> int:
         cells = [f"frames {r.frames if r.frames is not None else 'MISSING'}"]
         cells += [f"{k} {v}" for k, v in (("handles", r.handles), ("type", r.type),
                                           ("matte_offset", r.matte_offset),
-                                          ("offline_offset", r.offline_offset)) if v is not None]
+                                          ("offline_offset", r.offline_offset),
+                                          ("base", r.base),
+                                          ("mattes", "none" if r.no_mattes else None),
+                                          ("sources", r.sources and ";".join(r.sources)))
+                  if v is not None]
         print(f"{r.name}  (row {r.row})  " + "  ".join(cells) + ("  SKIP" if r.skip else ""))
         problems = [] if r.frames is not None else ["frames is empty (required)"]
         try:
@@ -486,8 +490,11 @@ def cmd_shots(a) -> int:
             q = str(Path(res(m["folder"])) / m["pattern"])
             print(f"  matte    {q}  {_seq_note(q)}  channel {m.get('channel', 'A')}  "
                   f"offset {m.get('offset')}")
-        for x in ins.get("sources") or []:
-            print(f"  source   {res(x['file'])}  {_seq_note(res(x['file']))}  offset {x.get('offset')}")
+        srcs = ins.get("sources") or []
+        kb = next((i for i, x in enumerate(srcs) if x.get("role") == "base"), 0)
+        for i, x in enumerate(srcs):
+            print(f"  source   {res(x['file'])}  {_seq_note(res(x['file']))}  offset {x.get('offset')}"
+                  + ("  (base)" if i == kb and len(srcs) > 1 or x.get("role") == "base" else ""))
         for label in ("output", "waivers"):
             if data.get(label):
                 q = res(data[label])

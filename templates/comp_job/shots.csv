@@ -1,5 +1,6 @@
-shot,frames,handles,type,matte_offset,offline_offset,base,skip,notes
-XYZ_010_020,151,8/8,comp,,,,,
-XYZ_010_030,96,8/8,split_screen,,,E02,,two plates; E02 is the background here
-XYZ_010_040,120,12/12,plain,0,,,,matte rendered with the slate frame
-XYZ_020_010,,8/8,,,,,x,waiting for the editorial count
+shot,frames,handles,type,matte_offset,offline_offset,base,mattes,sources,skip,notes
+XYZ_010_020,151,8/8,comp,,,,,,,
+XYZ_010_030,96,8/8,split_screen,,,E02,,,,two plates; E02 is the background here
+XYZ_010_040,120,12/12,plain,0,,,,,,matte rendered with the slate frame
+XYZ_010_050,88,8/8,plain,,,,none,E01,,no matte; one plate (E01) only
+XYZ_020_010,,8/8,,,,,,,x,waiting for the editorial count

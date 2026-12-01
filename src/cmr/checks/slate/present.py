@@ -62,6 +62,8 @@ class SlateConsistency(SlateCheck):
                 continue
             a, b = ra[name], rb[name]
             res = compare(a.text, b.text, tpl.type(name))
+            if res.status == "mismatch":    # narrow zeros may be on either frame's read
+                res = compare(b.text, a.text, tpl.type(name))
             text = f"{a.text} | {b.text}"
             ev = {"evidence": {"texts": [a.text, b.text], "confidence": [a.min_conf, b.min_conf]}}
             if res.status == "confusable":

@@ -136,20 +136,25 @@ def make_ctx(tmp_path, check_id, params, slate=(0, 149), frames=2010, w=1920):
 @pytest.fixture
 def fake_ocr(monkeypatch):
     """Per frame canned TSV: set fake_ocr[frame] = word list; default = the clean slate."""
-    pages, calls = {}, []
+    pages, calls, rereads = {}, [], []
     monkeypatch.setattr(ocr, "resolve_bin", lambda b: "tesseract")
 
     def ff(args, *a, **k):
-        calls.append(args)
+        (rereads if any("crop=" in x for x in args) else calls).append(args)
         Path(args[-1]).write_bytes(b"")
     monkeypatch.setattr(reader, "ffmpeg", ff)
 
     def run(img, *a, **k):
         f = int(Path(img).stem.split("_")[1])
+        if "_reread" in Path(img).stem:     # re-read crops: fake_ocr[("reread", frame, FIELD)]
+            rereads.append(["reread", Path(img).stem, k.get("whitelist")])
+            got = pages.get(("reread", f, Path(img).stem.split("_")[-1]))
+            return parsed(got) if got else []
         return parsed(pages.get(f, words()))
     monkeypatch.setattr(ocr, "run", run)
     reader._CACHE.clear()
-    pages["calls"] = calls
+    pages["calls"] = calls          # slate frame decodes
+    pages["rereads"] = rereads      # re-read crops (ffmpeg args) and OCR calls
     return pages
 
 
@@ -213,7 +218,7 @@ def test_consistency_change_uncertain_and_confusable(fake_ocr, tmp_path):
     assert set(out) == {"ARTIST", "DURATION", "AD-ID"}
     assert out["ARTIST"].severity == Severity.FAIL and "changes during the slate" in out["ARTIST"].message
     assert out["ARTIST"].evidence[0]["text"] == "Alex Example | Alex Exampe"
-    assert out["DURATION"].severity == Severity.WARN and "uncertain" in out["DURATION"].message
+    assert out["DURATION"].severity == Severity.INFO and "uncertain" in out["DURATION"].message  # D27 add. 2 (was WARN)
     assert out["AD-ID"].severity == Severity.INFO and "confusable" in out["AD-ID"].message
     assert (out["ARTIST"].frame_start, out["ARTIST"].frame_end) == (1, 148)
 

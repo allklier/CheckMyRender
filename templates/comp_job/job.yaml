@@ -34,6 +34,10 @@ job:
   #              split_screen, else plain)
   #   frames  -> the expected picture frame count (spec timing.program_duration_frames):
   #              REQUIRED per shot, it catches aborted renders
+  #   mattes  -> `none` = this shot has no matte (blank = the mattes listed below)
+  #   sources -> the plates this shot uses, `;`-separated, by number or a text in exactly one
+  #              plate's file name (E01 or E01;E02); blank = every plate listed below.
+  #              Plates not selected need not exist for that shot.
 
 # Which render to check: the latest version folder ({shot}_v007, {shot}_v008, ... each holding
 # one EXR sequence; version from the spec's job.folder_regex). EDIT folder and pattern.
@@ -69,6 +73,7 @@ inputs:
     # Comp mattes (EXR); render frame = matte frame + offset. Here the slate was inserted after
     # the comp, so render 1001 = matte 1000. inputs.matte_offset measures it and warns.
     # A shot whose matte is numbered differently: its row's matte_offset (all mattes).
+    # A shot without a matte: `none` in its row's `mattes` column.
     - {folder: "/path/to/shots/{shot}/precomp/mattes", pattern: "comp_matte_v01.######.exr", channel: A, offset: 1}   # EDIT
   # The source plates the render was comped from (EXR sequences: name.####.exr, one frame or a
   # folder). colour: what the plate's values are (default: the spec's video.working_space);
@@ -76,7 +81,8 @@ inputs:
   # source.colour fits one colour relationship per plate on the part of the frame it explains.
   # The background (base) plate is the first entry, or the one with `role: base` (one entry
   # at most; a shot's `base` column in shots.csv overrides it): with two or more plates it must
-  # explain >= 40 % of the frame. Regions a split screen refocused or regraded are not
+  # explain >= 40 % of the frame. A shot that uses only some of these plates: its row's
+  # `sources` column (e.g. E01); the base must be one of them. Regions a split screen refocused or regraded are not
   # expected to match their plate: that is reported as INFO, not as a problem.
   sources:
     - {file: "/path/to/shots/{shot}/plates/{shot}_E01_v000.####.exr", colour: lin_sgamut3cine, offset: 0}   # EDIT

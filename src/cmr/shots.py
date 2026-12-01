@@ -18,6 +18,16 @@ varies per shot lives in the shot list, a CSV the user edits in a spreadsheet:
                   exactly ONE source's file name (e.g. E02). Blank = the job default (the
                   entry with `role: base`, else the first). Applied by setting `role: base` on
                   that entry and removing it from the others (the list order is kept).
+                  With `sources` set, the base must be one of the selected plates.
+  mattes          blank = the job file's inputs.mattes; `none` = this shot has no mattes (the
+                  matte checks then run without them / skip as without `inputs.mattes`).
+  sources         blank = every inputs.sources plate of the job file; else the plates this
+                  shot uses, `;`-separated, each a 1-based position in the job file's list or
+                  a text found in exactly ONE plate's file name (e.g. `E01` or `E01;E02`).
+                  Plates not selected are dropped for the shot (they need not exist); the
+                  inferred shot type counts the selected plates. When neither `base` nor the
+                  job file's `role: base` names a selected plate, the first selected one is
+                  the base (the default rule).
   skip            yes/x/true/1 = left out of `--all-shots` (blank/no/false/0 = checked).
   notes           free text, ignored by cmr.
   x_<anything>    user columns, ignored by cmr, usable as {shot.x_<anything>}.
@@ -43,7 +53,7 @@ from .deliverables import norm_header
 from .textnorm import nfc
 
 COLUMNS = ("shot", "frames", "handles", "type", "matte_offset", "offline_offset", "base",
-           "skip", "notes")
+           "mattes", "sources", "skip", "notes")
 REQUIRED = ("shot", "frames")
 USER_PREFIX = "x_"
 SHOT_TYPES = ("plain", "split_screen", "comp")
@@ -70,6 +80,8 @@ class Shot:
     matte_offset: int | None = None
     offline_offset: int | None = None
     base: str | None = None
+    no_mattes: bool = False         # `mattes` cell `none`
+    sources: list[str] | None = None    # `sources` cell split at `;` (None = all plates)
     skip: bool = False
     cells: dict = field(default_factory=dict)   # normalised column -> stripped cell text
 
@@ -114,6 +126,17 @@ def _shot(cells: dict, line: int, path: str) -> Shot:
                 setattr(s, k, _int(cells[k], k))
         if cells.get("base"):
             s.base = cells["base"]
+        if cells.get("mattes"):
+            if cells["mattes"].lower() != "none":
+                raise ValueError(f"mattes {cells['mattes']!r}: `none` (this shot has no mattes) "
+                                 "or blank (the job file's mattes)")
+            s.no_mattes = True
+        if cells.get("sources"):
+            sel = [x.strip() for x in cells["sources"].split(";")]
+            if not all(sel):
+                raise ValueError(f"sources {cells['sources']!r}: plates separated by `;` "
+                                 "(1-based numbers or file-name texts), no empty entries")
+            s.sources = sel
         sk = cells.get("skip", "").lower()
         if sk and sk not in SKIP_YES | SKIP_NO:
             raise ValueError(f"skip {cells['skip']!r}: yes/x/true/1 to skip, blank/no/false/0 to check")
@@ -212,43 +235,71 @@ def tokens_in(obj) -> list[str]:
     return [m.group(0) for m in TOKEN.finditer(obj)] if isinstance(obj, str) else []
 
 
+def _plate(shot: Shot, src: list, v: str, col: str) -> int:
+    """Index of the inputs.sources entry a `base` / `sources` value names: a 1-based number,
+    else a text found in exactly one plate's file name."""
+    if v.isdigit():
+        k = int(v) - 1
+        if not 0 <= k < len(src):
+            raise ConfigError(f"{shot.where}: {col} {v}: the job file has {len(src)} source(s) "
+                              f"(1..{len(src)})")
+        return k
+    hits = [i for i, x in enumerate(src) if v in Path(x["file"]).name]
+    if len(hits) != 1:
+        raise ConfigError(f"{shot.where}: {col} {v!r} matches {len(hits)} source file names "
+                          f"({', '.join(Path(x['file']).name for x in src)}); it must match "
+                          "exactly one (or give its number)")
+    return hits[0]
+
+
 def apply(job: dict, shot: Shot) -> dict:
     """The shot's cells into the (substituted) job dict: handles -> job.handles, type ->
     job.shot_type, matte_offset -> every matte's offset, offline_offset -> offline.offset (else
-    the head handle when the job file sets no offline offset). A set cell overrides the job
-    file. ConfigError when an offset column is set but the job file has no such input."""
+    the head handle when the job file sets no offline offset), mattes `none` -> no mattes,
+    sources -> the selected plates only, base -> `role: base` on that plate. A set cell
+    overrides the job file. ConfigError when a column is set but the job file has no such
+    input, or the base is not one of the selected plates."""
     if shot.handles:
         job.setdefault("job", {})["handles"] = shot.handles
     if shot.type:
         job.setdefault("job", {})["shot_type"] = shot.type
     inp = job.get("inputs") or {}
+    if shot.no_mattes:
+        if shot.matte_offset is not None:
+            raise ConfigError(f"{shot.where}: matte_offset is set but mattes is `none`")
+        inp.pop("mattes", None)
     if shot.matte_offset is not None:
         if not inp.get("mattes"):
             raise ConfigError(f"{shot.where}: matte_offset is set but the job file has no "
                               "inputs.mattes")
         for m in inp["mattes"]:
             m["offset"] = shot.matte_offset
-    if shot.base is not None:
+    if shot.base is not None or shot.sources is not None:
+        what = "base" if shot.sources is None else "sources"
         src = inp.get("sources") or []
         if not src:
-            raise ConfigError(f"{shot.where}: base is set but the job file has no inputs.sources")
-        if shot.base.isdigit():
-            k = int(shot.base) - 1
-            if not 0 <= k < len(src):
-                raise ConfigError(f"{shot.where}: base {shot.base}: the job file has "
-                                  f"{len(src)} source(s) (1..{len(src)})")
+            raise ConfigError(f"{shot.where}: {what} is set but the job file has no inputs.sources")
+        sel = list(range(len(src))) if shot.sources is None else \
+            [_plate(shot, src, v, "sources") for v in shot.sources]
+        dup = sorted({i + 1 for i in sel if sel.count(i) > 1})
+        if dup:
+            raise ConfigError(f"{shot.where}: sources {';'.join(shot.sources)!r} selects plate(s) "
+                              f"{dup} more than once")
+        if shot.base is not None:
+            k = _plate(shot, src, shot.base, "base")
+            if k not in sel:
+                raise ConfigError(f"{shot.where}: base {shot.base!r} is plate {k + 1} "
+                                  f"({Path(src[k]['file']).name}), which is not one of the shot's "
+                                  f"sources {';'.join(shot.sources)!r}")
         else:
-            hits = [i for i, x in enumerate(src) if shot.base in Path(x["file"]).name]
-            if len(hits) != 1:
-                raise ConfigError(f"{shot.where}: base {shot.base!r} matches {len(hits)} source "
-                                  f"file names ({', '.join(Path(x['file']).name for x in src)}); "
-                                  "it must match exactly one (or give its number)")
-            k = hits[0]
-        for i, x in enumerate(src):     # the base plate (D41 addendum): role, order kept
+            k = next((i for i in sel if src[i].get("role") == "base"), sel[0])
+        sel = sorted(sel)                   # the job file's order is kept
+        for i in sel:                       # the base plate (D41 addendum): role, order kept
             if i == k:
-                x["role"] = "base"
+                src[i]["role"] = "base"
             else:
-                x.pop("role", None)
+                src[i].pop("role", None)
+        inp["sources"] = [src[i] for i in sel]
     off = inp.get("offline")
     if shot.offline_offset is not None:
         if not off:

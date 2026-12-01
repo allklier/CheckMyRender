@@ -15,6 +15,11 @@ read nothing). The picture frames after the slate are flat grey.
 
     python tests/slate/make_exr_slate.py OUTDIR [--size 4096x2304] [--frames 12]
                                          [--defect NAME ...] [--date YYYY_MM_DD]
+                                         [--shot XYZ_000_100 --version 1 --value-font F]
+
+Narrow zeros (D27 addendum 2): `--value-font PATH[@INSTANCE]` draws the VALUES in another font
+(e.g. NARROW_ZERO_FONT = Ubuntu Condensed, whose zero is half as wide as the label font's O;
+a variable font's named instance after `@`); `--shot`/`--version` give zero-heavy values.
 
 Needs numpy, Pillow and ffmpeg (the make_spot.py set). Defects (each changes one slate value):
 wrong_version, wrong_range, wrong_handles, wrong_shot (FILE NAME of another shot), old_date.
@@ -46,8 +51,20 @@ FOOTER_Y = 0.93
 LINEAR_BG, LINEAR_LABEL, LINEAR_VALUE = 0.004, 0.1, 1.0
 
 
-def slate_values(n_picture: int, defects=(), date: str | None = None) -> dict:
+# a free font with a narrow zero: Ubuntu Condensed (zero 0.42 em vs 0.85 em for the label
+# font's O, DejaVu Sans Bold); Ubuntu font licence; shipped with Ubuntu (fonts-ubuntu)
+NARROW_ZERO_FONT = "/usr/share/fonts/truetype/ubuntu/Ubuntu[wdth,wght].ttf@Condensed"
+
+
+def font_exists(spec: str | None) -> bool:
+    return not spec or Path(spec.split("@")[0]).is_file()
+
+
+def slate_values(n_picture: int, defects=(), date: str | None = None, shot: str = SHOT,
+                 version: int = VERSION) -> dict:
     v = dict(VALUES)
+    v.update({"SHOT NAME": shot, "VERSION": str(version),
+              "FILE NAME": f"{shot}_v{version:03d}_{SUFFIX}"})
     v["FRAME RANGE"] = str(n_picture)
     v["DATE"] = date or datetime.date.today().strftime("%Y_%m_%d")
     for d in defects:
@@ -56,13 +73,18 @@ def slate_values(n_picture: int, defects=(), date: str | None = None) -> dict:
     return v
 
 
-def slate_linear_709(width: int, height: int, values: dict, seed: int = 0) -> np.ndarray:
-    """float32 [h, w, 3] scene-linear Rec.709 slate picture."""
+def slate_linear_709(width: int, height: int, values: dict, seed: int = 0,
+                     value_font: str | None = None) -> np.ndarray:
+    """float32 [h, w, 3] scene-linear Rec.709 slate picture. `value_font`: PATH[@INSTANCE]
+    for the values (default the regular test font)."""
     from PIL import Image, ImageDraw, ImageFont
     rng = np.random.default_rng(seed)
     size = max(12, int(height * 0.028))
     bold = ImageFont.truetype(FONT, size)
-    reg = ImageFont.truetype(FONT_REGULAR, size)
+    path, _, inst = (value_font or FONT_REGULAR).partition("@")
+    reg = ImageFont.truetype(path, size)
+    if inst:
+        reg.set_variation_by_name(inst)
     small = ImageFont.truetype(FONT_REGULAR, int(size * 0.6))
     lab = Image.new("L", (width, height), 0)
     val = Image.new("L", (width, height), 0)
@@ -105,15 +127,19 @@ def write_exr(path: Path, rgb: np.ndarray, ffmpeg: str = "ffmpeg") -> None:
 
 
 def make(outdir: Path, size=(4096, 2304), n_picture: int = 12, defects=(), date=None,
-         first: int = 1000, ffmpeg: str = "ffmpeg") -> dict:
-    """Write one slated sequence; returns {folder, pattern, values, first, last}."""
+         first: int = 1000, ffmpeg: str = "ffmpeg", shot: str = SHOT, version: int = VERSION,
+         value_font: str | None = None, overrides: dict | None = None) -> dict:
+    """Write one slated sequence; returns {folder, pattern, values, first, last}.
+    `overrides`: slate field -> value (planted errors beyond DEFECTS)."""
     name = "+".join(sorted(defects)) or "clean"
     d = Path(outdir) / name
     d.mkdir(parents=True, exist_ok=True)
     w, h = size
-    values = slate_values(n_picture, defects, date)
-    pre = f"{SHOT}_v{VERSION:03d}."
-    write_exr(d / f"{pre}{first:04d}.exr", to_sgamut3cine(slate_linear_709(w, h, values)), ffmpeg)
+    values = slate_values(n_picture, defects, date, shot, version)
+    values.update(overrides or {})
+    pre = f"{shot}_v{version:03d}."
+    write_exr(d / f"{pre}{first:04d}.exr",
+              to_sgamut3cine(slate_linear_709(w, h, values, value_font=value_font)), ffmpeg)
     grey = to_sgamut3cine(np.full((h, w, 3), 0.18, np.float32))
     write_exr(d / f"{pre}{first + 1:04d}.exr", grey, ffmpeg)
     for k in range(2, n_picture + 1):       # identical flat frames: hard links of the first
@@ -131,9 +157,14 @@ def main(argv=None) -> int:
     ap.add_argument("--frames", type=int, default=12, help="picture frames after the slate")
     ap.add_argument("--defect", action="append", default=[], choices=sorted(DEFECTS))
     ap.add_argument("--date", help="slate DATE (YYYY_MM_DD; default today)")
+    ap.add_argument("--shot", default=SHOT)
+    ap.add_argument("--version", type=int, default=VERSION)
+    ap.add_argument("--value-font", help="PATH[@INSTANCE] for the values (narrow zeros: "
+                    f"{NARROW_ZERO_FONT})")
     a = ap.parse_args(argv)
     w, h = (int(x) for x in a.size.lower().split("x"))
-    info = make(Path(a.outdir), (w, h), a.frames, a.defect, a.date)
+    info = make(Path(a.outdir), (w, h), a.frames, a.defect, a.date, shot=a.shot,
+                version=a.version, value_font=a.value_font)
     print(f"{info['folder']}/{info['pattern']}")
     return 0
 
