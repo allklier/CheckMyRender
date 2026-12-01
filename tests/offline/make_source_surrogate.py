@@ -53,7 +53,7 @@ PLAIN_MISSING = {"plain_missing_small": (0.11, 0.28, 0.25, 0.87),   # the post, 
                  "plain_missing_big": (0.00, 0.40, 0.75, 0.87)}     # 35 %
 SPLIT_VARIANTS = ("split_clean", "split_b_acescg", "split_b_ap0", "split_b_logaslin",
                   "split_b_grade", "split_b_bigshift", "split_b_shifted", "split_othertime",
-                  "split_wrongtake", "split_missing")
+                  "split_wrongtake", "split_missing", "split_clean_grain", "split_b_acescg_grain")
 PLAIN_VARIANTS = ("plain_clean", *PLAIN_MISSING, "plain_othertime", "plain_wrongtake")
 OFFLINES = {"split_239": ("split_clean", 2.39), "split_185": ("split_clean", 1.85),
             "split_none": ("split_clean", None), "split_takeA": ("plateA", 2.39),
@@ -142,12 +142,19 @@ def render(v, k, A, B, A2, B2, Cc):
         if v == "plain_wrongtake":
             return Cc[k]
         return blur_region(A[k], PLAIN_MISSING[v]) if v in PLAIN_MISSING else A[k]
+    grain = v.endswith("_grain")
+    v = v[:-len("_grain")] if grain else v
     b = B2[k] if v == "split_othertime" else Cc[k] if v == "split_wrongtake" else b_variant(v, B[k], k)
     w = seam(A.shape[2])
     out = cg(A[k] * (1 - w) + b * w, k)
     if v == "split_missing":
         out = blur_region(out, SPLIT_MISSING)
-    return out
+    if grain:                     # re-grained comp: 4 % multiplicative grain, 1 px correlated
+        import cv2
+        g = np.random.default_rng(1000 + k).normal(0, 1, out.shape).astype(np.float32)
+        g = cv2.GaussianBlur(g, (0, 0), 0.7)
+        out = out * (1 + 0.04 * g / max(float(g.std()), 1e-6))
+    return out.astype(np.float32)
 
 
 def offline_frame(lin, ow, oh, aspect, label):

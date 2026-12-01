@@ -268,6 +268,22 @@ to run with a writable "protected" folder (guards).
   and the test then failed to name the confusion on /usr/bin/ffmpeg 6.1.1; now identical numbers on
   6.1.1 and 7.1.1). Surrogate validation (not a test): `tests/offline/make_surrogate.py
   OUTDIR --slog3 CLIP --rec709 CLIP --log3g10 CLIP` (stock clips by path, refuses a checkout).
+- Source plates, offline matte and content (D41, D36 addendum, D42; detail
+  src/cmr/checks/source/CLAUDE.md, src/cmr/checks/offline/CLAUDE.md):
+  `tests/unit/test_source_colour.py` (numpy + OpenCV; smoke gates: identity split screen =
+  identity fit, "same"; B read as ACEScg named for B only; plate offset measured on a split with
+  a colour error; plus log-as-linear, moderate grade, CG owned by nobody, static plate not
+  measurable), `tests/unit/test_offline_matte_content.py` (matte with a burn-in in the bar,
+  compare ok/mismatch/undeclared/unknown, pillarbox, exclusion union; content identity gate
+  under a grade, blurred element, other picture, flat offline; shot type set/inferred),
+  `tests/unit/test_job_inputs_sources.py` (schema, defaults, errors, matte/ignore_regions,
+  SourceInput.pair), `tests/test_inputs_coverage_media.py::test_coverage_lines_for_source_plates`,
+  `tests/test_source_offline_media.py` (slow ~17 s, full tier: synthetic split screen with B
+  read as ACEScg, 2.39 JPEG offline with burn-in, +2 offset: B named, A PASS, offsets PASS,
+  matte PASS / WARN declared none / INFO undeclared, content PASS split screen inferred, offline
+  colour INFO only, a wrong plate offset WARNs). Surrogate validation (not a test):
+  `tests/offline/make_source_surrogate.py OUTDIR --farm CLIP --city CLIP --other CLIP` then
+  `tests/offline/validate_source.py OUTDIR [--cases ...] [--quality fast|high] [--json F]`.
 - Tier env for tests: a conda env with python 3.12, pyyaml, jsonschema, pytest, ffmpeg 7.1.1,
   py-openimageio, py-opencv, pytorch cpu + the akcommon wheel; run with `PYTHONNOUSERSITE=1
   PYTHONPATH=src <env>/bin/python -m pytest` (a user site numpy otherwise leaks in). Put

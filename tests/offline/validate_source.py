@@ -30,6 +30,8 @@ CASES = {
     "split_b_grade": ("split_b_grade", "split_239", SPLIT, {"aspect": 2.39}, None, ALL),
     "split_b_bigshift": ("split_b_bigshift", "split_239", SPLIT, {"aspect": 2.39}, None, ALL),
     "split_b_shifted": ("split_b_shifted", "split_239", SPLIT, {"aspect": 2.39}, None, ALL),
+    "split_clean_grain": ("split_clean_grain", "split_239", SPLIT, {"aspect": 2.39}, None, ALL),
+    "split_b_acescg_grain": ("split_b_acescg_grain", "split_239", SPLIT, {"aspect": 2.39}, None, ALL),
     "split_othertime": ("split_othertime", "split_239", SPLIT, {"aspect": 2.39}, None, ALL),
     "split_wrongtake": ("split_wrongtake", "split_239", SPLIT, {"aspect": 2.39}, None, ALL),
     "split_missing": ("split_missing", "split_239", SPLIT, {"aspect": 2.39}, None, ALL),

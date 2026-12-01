@@ -11,9 +11,10 @@ Never WARN/FAIL for partial coverage (mattes legitimately cover part of a shot; 
 is timing.frame_count's job); frames without a pair are always named as compact ranges.
 Picture frames = the program range of the head/tail layout (D7), as render frame numbers (an
 EXR sequence's numbers; a movie's file frame indices). Pairing as the checks pair: mattes by
-`MatteInput.pair` (number - offset), sources (D41) the same way; the offline by number - offset (offline.colour itself
-places shots by picture; the line states what the configured offset covers). Core check: no
-analysis tier needed (sequence scans, ffprobe for a movie offline)."""
+`MatteInput.pair` (number - offset), sources (D41) the same way; the offline by number -
+offset (offline.colour itself places shots by picture; the line states what the configured
+offset covers). Core check: no analysis tier needed (sequence scans, ffprobe for a movie
+offline)."""
 from __future__ import annotations
 
 from ..engine import Skip, register, Check

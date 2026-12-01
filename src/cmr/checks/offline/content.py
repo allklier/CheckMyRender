@@ -9,8 +9,9 @@ Per tile, zero-mean normalised cross-correlation (ZNCC) of the two lumas' detail
 its Gaussian blur, sigma `HIGHPASS`): invariant to the offline's grade (gain and offset per
 tile; a tone curve is close to affine inside a tile), high where the render shows the same
 structure, low where an element is missing (blurred or painted away: the low frequencies that
-remain do not count), replaced or another take. Reproduced share = edge energy (sum of the offline's gradient magnitude on edge pixels) in
-tiles with ZNCC >= `NCC_MIN`, over the edge energy of every judged tile. Tiles with less than
+remain do not count), replaced or another take. Reproduced share = edge energy (sum of the
+offline's gradient magnitude on edge pixels) in tiles with ZNCC >= `NCC_MIN`, over the edge
+energy of every judged tile. Tiles with less than
 half their pixels usable (matte, burn-ins, outside the render's footprint) are not judged.
 """
 from __future__ import annotations
@@ -22,8 +23,6 @@ NCC_MIN = 0.5         # tile correlation for "the render reproduces this structu
 EDGE_TOP = 0.2        # strongest 20 % of the usable pixels are edge pixels ...
 EDGE_MIN = 0.01       # ... with a gradient magnitude of at least this (code values / px)
 Y709 = np.array([0.2126, 0.7152, 0.0722], np.float32)
-
-
 HIGHPASS = 3.0         # px: the correlation is taken on luma minus its Gaussian blur of this
                        # sigma (detail only: a blurred-away element keeps its low frequencies)
 

@@ -275,6 +275,26 @@ class DarkFringe(AnalysisCheck):
   `open_sequence(read_headers=False, exts=IMAGE_EXTS)` at config time (no frames / wrong type
   = ConfigError); the `offline` dict gets `sequence: bool` and `offset`.
 - Input coverage: check `inputs.coverage` (INFO line per input; comp/CLAUDE.md).
+- Source plates (D41, built 2026-12-01): `inputs.sources: [{file, colour, offset}]` (JOB_SCHEMA,
+  additionalProperties false; `file` required: an EXR sequence pattern, printf form, one frame or
+  a folder with one sequence, scanned at config time, ConfigError when missing / not EXR;
+  `colour` = colour space name, default None = the render's working space; `offset` as for
+  mattes). `config.job_inputs` adds the `sources` key only when given (older dict shapes
+  unchanged). `inputs.SourceInput(file, colour, offset)`: `.name` (sequence display name),
+  `.sequence()`, `.frames()` (ExrFrames), `.pair(media, i, seq)` (number - offset, as
+  MatteInput). `JobInputs.sources`, `has("sources")`; `given()` has `sources` only when given
+  (report 1.6 schema: optional `inputs.given.sources`, additive, schema version unchanged).
+  `analysis.INPUT_MODULES["sources"] = (numpy, OpenImageIO)`. Checks: `inputs.coverage` (one
+  line per plate), `inputs.source_offset` (inputs_offset.py), `source.colour`
+  (checks/source/CLAUDE.md).
+- Offline matte declaration (D36 addendum): `inputs.offline.matte: none | {aspect: N}` and
+  `inputs.offline.ignore_regions: [{x0, y0, x1, y1}]` (frame fractions, as slate templates;
+  x1 > x0 and y1 > y0 or ConfigError); both keys appear in the offline dict only when given.
+  Used by offline.matte / offline.colour / offline.content (checks/offline/CLAUDE.md).
+- Shot type (D42): `job.shot_type: plain | split_screen | comp` (JOB_SCHEMA `job` and
+  SPEC_SCHEMA `job`; job data, merged into the spec as the other job keys, read by
+  offline.content as `ctx.spec["job"]["shot_type"]`); not set = inferred from the number of
+  `inputs.sources`.
 
 ## job.yaml as the entry point (D31; report schema 1.4)
 - Job file (`config.JOB_SCHEMA`, `job_version: 1`): sections `job` / `deliverables` / `slate`
