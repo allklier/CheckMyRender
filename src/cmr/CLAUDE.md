@@ -223,8 +223,9 @@ class DarkFringe(AnalysisCheck):
     gamut or range change; negatives and > 1 kept; NaN kept), data window placed in the display
     window (outside = 0, overscan cut). Default channels R,G,B when all present, else all;
     `all_channels` lists the file's. `read_exr(path, channels)` is the single-frame helper.
-- Run integration: same `cmr check` run, after the ffmpeg pass (checks run in id order; analysis
-  checks have no taps). `--quality`, findings cap, waivers (category; per-finding fingerprints
+- Run integration: same `cmr check` run, after the ffmpeg pass (analysis checks have no taps;
+  since 2026-12-01 they run concurrently, see "Concurrent analysis checks" below; findings
+  still in id order). `--quality`, findings cap, waivers (category; per-finding fingerprints
   only for movie files), logging (paths redacted) apply unchanged. Run modes (D26): the decode
   ffmpeg and numpy inherit nice/limits; `ctx.threads` = the run's filter-thread budget (2 in
   background mode) for checks that set torch/OpenCV threads (not enforced by cmr).
