@@ -232,3 +232,27 @@ def test_ocr_cached_per_file(fake_ocr, tmp_path):
     ctx2.media = ctx.media
     run_check(chk2, ctx2)
     assert len(fake_ocr["calls"]) == 2          # two frames decoded once for both checks
+
+
+def test_aligned_label_merged_with_value_is_split():
+    """Real 4K slate geometry (2026-12-01): label column ends at x 0.198-0.199 of 4096 px, values
+    start at 0.214-0.215, a ~65 px gap under the 1.5 x text-height segment gap, so PROJECT and
+    FRAME RANGE merged with their values and were 'not found'. Fictional values."""
+    W, H, h = 4096, 2304, 46
+    rows = [("PROJECT", 0.134, 0.199, "9999_FictionalName", 0.215, 0.343, 0.376),
+            ("SHOT NAME", 0.115, 0.198, "ABC_012_034", 0.215, 0.305, 0.418),
+            ("VERSION", 0.135, 0.198, "8", 0.215, 0.222, 0.461),
+            ("FRAME RANGE", 0.096, 0.198, "151", 0.214, 0.230, 0.546),
+            ("HANDLES", 0.133, 0.198, "8/8", 0.215, 0.235, 0.589)]
+    ws = []
+    for lab, lx0, lx1, val, vx0, vx1, cy in rows:
+        parts = lab.split()
+        step = (lx1 - lx0) / len(parts)
+        for i, p in enumerate(parts):
+            ws.append(ocr.Word(p, 96.0, int((lx0 + i * step) * W), int(cy * H - h / 2), int(step * W * 0.9), h))
+        ws.append(ocr.Word(val, 90.0, int(vx0 * W), int(cy * H - h / 2), int((vx1 - vx0) * W), h))
+    t = template.Template({"layout": "aligned", "fields": {
+        "PROJECT": {}, "SHOT NAME": {}, "VERSION": {}, "FRAME RANGE": {}, "HANDLES": {}}})
+    got = {k: v.text for k, v in ocr.pair_aligned(ws, t).items()}
+    assert got == {"PROJECT": "9999_FictionalName", "SHOT NAME": "ABC_012_034", "VERSION": "8",
+                   "FRAME RANGE": "151", "HANDLES": "8/8"}

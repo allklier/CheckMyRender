@@ -269,6 +269,17 @@ other 4 spots: no slate finding; slate.bars SKIPPED (no bars). psm 4/6/11 were n
   `-format half -compression zip16`); tests `tests/test_slate_exr_media.py` and
   `tests/unit/test_slate_exr.py` (tests/CLAUDE.md).
 
+## Merged label + value on aligned slates (fixed 2026-12-01, real 4K comp slate)
+On a real 4096-wide comp slate the gap between the label column's right edge and the value
+column was ~65 px (0.016 of the width), under the segment gap of 1.5 x text height, so
+`segments()` merged `PROJECT` and `FRAME RANGE` with their values and they were reported
+"label not found" (tesseract itself read every word at conf 85-97). `pair_aligned` now splits a
+segment that BEGINS with a template label when that label part ends on the label column's right
+edge (median right edge of whole labels and label prefixes, +-1 label height); a value that only
+starts with a label word (e.g. `third value` next to a THIRD field) starts right of that edge
+and is never split. Verified on the real slate (all 8 fields paired); regression test
+`test_aligned_label_merged_with_value_is_split` (geometry of that slate, fictional values).
+
 ## Limits / not handled
 - EXR sequences: the 1-frame comp slate verified on synthetic slates only.
 - Two slate styles: `aligned` (right-aligned labels, left-aligned values) and `label_colon`;

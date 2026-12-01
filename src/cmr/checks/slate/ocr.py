@@ -244,9 +244,48 @@ def pair_colon(words: list[Word], tpl: Template) -> dict[str, FieldRead]:
     return out
 
 
+def _seg(ws: list[Word], line: int) -> dict:
+    return {"text": " ".join(w.text for w in ws), "x0": min(w.x for w in ws),
+            "x1": max(w.x + w.w for w in ws), "cy": statistics.mean(w.cy for w in ws),
+            "h": statistics.median(w.h for w in ws), "words": ws, "line": line}
+
+
+def _split_label_prefix(segs: list[dict], tpl: Template) -> list[dict]:
+    """A segment that BEGINS with a known label but holds more words is split into label + rest:
+    when the gap between the label and value columns is under the segment gap (1.5 x text
+    height), segments() merges them ('PROJECT 1234_Name'; seen on a real 4K slate with a
+    ~65 px column gap). Only when the label part ENDS on the label column's right edge (median
+    right edge of whole labels and label prefixes, +-1 label height): a value that merely starts
+    with a label word ('third value' next to a THIRD field) starts right of that edge and is
+    never split. The longest label prefix wins; a whole-segment label is left alone."""
+    cand = {}
+    for i, s in enumerate(segs):
+        ws = s["words"]
+        if norm_label(s["text"]) in tpl.alias:
+            continue
+        cut = next((k for k in range(len(ws) - 1, 0, -1)
+                    if norm_label(" ".join(w.text for w in ws[:k])) in tpl.alias), None)
+        if cut is not None:
+            cand[i] = cut
+    if not cand:
+        return segs
+    edges = [s["x1"] for s in segs if norm_label(s["text"]) in tpl.alias]
+    edges += [max(w.x + w.w for w in segs[i]["words"][:k]) for i, k in cand.items()]
+    right = statistics.median(edges)
+    hmed = statistics.median(s["h"] for s in segs)
+    out = []
+    for i, s in enumerate(segs):
+        k = cand.get(i)
+        if k is not None and abs(max(w.x + w.w for w in s["words"][:k]) - right) < hmed:
+            out += [_seg(s["words"][:k], s["line"]), _seg(s["words"][k:], s["line"])]
+        else:
+            out.append(s)
+    return out
+
+
 def pair_aligned(words: list[Word], tpl: Template) -> dict[str, FieldRead]:
     """Right-aligned label column, left-aligned value column (the spike layout)."""
-    segs = segments(words) if words else []
+    segs = _split_label_prefix(segments(words), tpl) if words else []
     labels = [s for s in segs if norm_label(s["text"]) in tpl.alias]
     if not labels:
         return {}
