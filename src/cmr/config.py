@@ -216,6 +216,15 @@ def job_inputs(inp: dict | None, base: Path) -> dict | None:
                           "edit": path(off["edit"], "offline.edit") if off.get("edit") else None,
                           "colour": off.get("colour") or DEFAULT_OFFLINE_COLOUR,
                           "offset": off.get("offset"), "sequence": seq}
+        # D36 addendum: declared matte / extra exclusions (keys only when given)
+        if "matte" in off:
+            out["offline"]["matte"] = off["matte"]
+        for i, r in enumerate(off.get("ignore_regions") or []):
+            if not (r["x1"] > r["x0"] and r["y1"] > r["y0"]):
+                raise ConfigError(f"job inputs: offline.ignore_regions[{i}]: x1 > x0 and y1 > y0 "
+                                  f"needed (frame fractions), got {r}")
+        if off.get("ignore_regions"):
+            out["offline"]["ignore_regions"] = off["ignore_regions"]
     for i, m in enumerate(inp.get("mattes") or []):
         folder = path(m["folder"], f"mattes[{i}].folder", folder=True)
         try:
@@ -228,6 +237,18 @@ def job_inputs(inp: dict | None, base: Path) -> dict | None:
         out["mattes"].append({"folder": folder, "pattern": m["pattern"],
                               "channel": m.get("channel") or DEFAULT_MATTE_CHANNEL,
                               "offset": m.get("offset")})
+    if inp.get("sources"):          # D41: source plates (EXR sequences); key only when given
+        out["sources"] = []
+    for i, s in enumerate(inp.get("sources") or []):
+        f = str((base / Path(s["file"]).expanduser()).resolve())
+        try:
+            sq = open_sequence(f, read_headers=False)
+        except SequenceError as e:
+            raise ConfigError(f"job inputs: sources[{i}].file: {e}") from None
+        if sq.suffix.lower() != ".exr":
+            raise ConfigError(f"job inputs: sources[{i}].file {s['file']!r}: an EXR sequence "
+                              "(name.####.exr, name.%04d.exr, one frame or a folder)")
+        out["sources"].append({"file": f, "colour": s.get("colour"), "offset": s.get("offset")})
     return out
 
 

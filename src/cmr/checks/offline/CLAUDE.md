@@ -198,10 +198,98 @@ per 434 frames.
 - Real-case note: a single-shot comp has no neighbours, so offline.colour reports only the
   offset and (scene-referred offline, e.g. `lin_sgamut3cine`) the whole-job note.
 
+## Shared pipeline, matte, content, per-shot INFO (D36 addendum, D42; built 2026-12-01)
+Files added: `matte.py` (offline bars: detection, comparison, exclusion mask; numpy/OpenCV),
+`content.py` (edge-match core; numpy/OpenCV). Checks in `check.py`: `offline.matte`,
+`offline.content` (besides `offline.colour`).
+- **Shared, cached pipeline** (`pipeline.prepare`): offline copy (temp dir kept for the run),
+  matte detection, offline stringout + cuts, final scan, shot mapping, offset verdict; key =
+  (render path, offline file/offset/edit, job edit, both colour spaces, analysis width, matte
+  declaration, ignore regions); one entry (a new key cleans the old temp dir). Aligned frame
+  pairs per shot are cached on it too (`shot_pairs`, key (shot, record frames, width)), so
+  offline.colour and offline.content decode and align each shot once. Settings that change
+  `frames_per_shot` between the two checks compute their own pairs.
+- **Exclusions** for every offline comparison (alignment holdout, colour samples, content):
+  akcommon text/burn-in holdouts (as before) OR detected bars OR declared bars (centred, from the
+  declared aspect) OR `ignore_regions`; bars grown by 1 % of the height (the bar edge is a strong
+  edge the render does not have). The union is used whatever offline.matte reports.
+- **offline.matte** (`matte.detect`): 16 offline frames over the whole offline (image sequences
+  read directly with OpenCV, EXR via OpenImageIO clipped 0..1; movies via akcommon decode) at
+  640 px; a pixel is always-dark when luma < 0.06 in every sampled frame; a bar row/column has
+  >= 60 % always-dark pixels (a burn-in in the bar covers less of the row: akcommon
+  `detect_letterbox` uses the row MAX and stops at the burn-in, so it is not used: akcommon
+  candidate); bars = runs from the frame edge, >= 1 % of the frame; picture aspect = picture
+  width / height (square pixels). Dark everywhere = "not measurable" (INFO). Compare
+  (`aspect_tolerance` 0.02 relative): declared {aspect} and detected within tolerance = PASS;
+  declared `none` + bars, declared aspect + no bars, other aspect = WARN (profile severity);
+  not declared = INFO naming what to add (the aspect snapped to a common value within 1 %:
+  1.33 1.37 1.5 1.66 1.78 1.85 1.9 2.0 2.2 2.35 2.39). Cached per (offline file + mtime, width).
+  Params: `analysis_width`, `aspect_tolerance`, `black`, `min_dark_share`.
+- **offline.content** (`content.edge_match` per aligned pair, `pipeline.shot_content`): the
+  render warped onto the offline raster in the offline's code values; usable = inside the
+  render's footprint, akcommon `valid`, not excluded. Offline edges = strongest 20 % of the usable
+  pixels' gradient magnitude (Sobel / 8 on luma blurred sigma 1), at least 0.01 code/px. Per
+  16 px tile ZNCC of the high-pass luma (minus its Gaussian blur, sigma 3 px: a blurred-away
+  element keeps its low frequencies, which matched at 91 % on an 18 % element before the
+  high-pass); share = offline edge energy in tiles with ZNCC >= 0.5 / edge energy of the judged
+  tiles (>= half usable), weighted over the shot's frames. Not aligned = share 0 ("could not be
+  aligned: nothing of the offline found", WARN); offline shot not found in the render = WARN;
+  no offline structure = SKIPPED. Verdict per shot: < `min_any_match` (0.15) WARN for every
+  type; < `min_edge_match[type]` WARN; else PASS with the share. Shot type: job `job.shot_type`
+  (set) else inferred (>= 2 `inputs.sources` = split_screen, else plain); message and evidence
+  say which. Defaults `min_edge_match` {plain 0.85, split_screen 0.5 (user), comp 0.5}; plain
+  calibrated below. Params: `final_colour`, `frames_per_shot`, `analysis_width`,
+  `min_edge_match`, `min_any_match`, `ncc_min`, `edge_top`. Why a separate check and not a part
+  of offline.colour: its verdict is a WARN by design while the colour against a display offline
+  is informational, it is enabled per job on its own, and with the cached pipeline the cost of
+  the split is nil.
+- **offline.colour per shot** (D36 addendum): for a DISPLAY offline every judged shot without a
+  break gets an INFO "final vs offline as declared (informational: a display offline may carry
+  a grade)" with exposure, balance and saturated-colour change (`fit.describe` against the
+  identity relationship; evidence `vs_offline`). A single-shot run never WARNs (no neighbours);
+  multi-shot jobs keep the neighbour rule as built. Summary evidence gains `matte`.
+
+### Validation (2026-12-01; tests/offline/make_source_surrogate.py, validate_source.py)
+Offlines: 1280x720 JPEG q90, display BT.1886 with a look (+15 % saturation, x1.2, R +3 % /
+B -3 %), numbered 1001.. = render 1009.. (offset +8), 2.39 letterbox (92 rows) with a frame
+number + timecode burn-in in the bottom bar; variants 1.85 bars, no bars, and an offline made
+from plate A alone (the editor's temp without the split). Renders as in source/CLAUDE.md.
+
+| case | type (how) | content share | verdict |
+|---|---|---|---|
+| split clean | split_screen (inferred) | 0.997 | PASS |
+| split, B colour confusions / grades / regrain | split_screen | 0.995-1.000 | PASS (colour is not content) |
+| split, B repositioned x1.05 +40/+24 px | split_screen | 0.894 | PASS |
+| split, B = same clip 60 frames later | split_screen | 0.937 | PASS (not detectable) |
+| split, element blurred away on B (10 % of frame) | split_screen / comp (set) | 0.645 | PASS (> 0.5) |
+| split, B = another clip | split_screen | 0.159 | WARN |
+| split render vs offline of take A only | split_screen | 0.455 | WARN (< 0.5) |
+| plain clean | plain (inferred) | 0.994 | PASS |
+| plain, post blurred away (8 % of frame) | plain | 0.770 | WARN |
+| plain, element blurred away (17 %) | plain (inferred / set) | 0.571 | WARN |
+| plain, element blurred away (35 %) | plain | 0.384 | WARN |
+| plain, same clip 130 frames later | plain | 0.942 | PASS (not detectable) |
+| plain, another clip | plain | 0.0 (not aligned) | WARN |
+
+Plain limit 0.85: clean 0.99, the smallest planted element 0.77 (margin 0.08 below, 0.14 above
+clean); a same-setup other take (0.94) is not separable. Split screens at the user's 0.5: a
+missing element on one side (0.645) is NOT caught, a wrong plate is; an offline of one take
+against the split render measures 0.455 here and WARNs (the share depends on where the edges
+are: this offline's strongest edges sit in take A's half): if single-take offlines are normal
+for split screens, 0.4 would pass them (decision for the user). Before the high-pass the same
+plain variants measured 0.97 / 0.96 / 0.91 (a blurred element keeps its low frequencies).
+offline.matte: 2.39 as declared PASS (detected 2.388), 1.85 as declared PASS (1.85), 1.85 vs
+declared 2.39 WARN, no bars vs declared 2.39 WARN, 2.39 vs declared none WARN, undeclared INFO
+"add inputs.offline.matte: {aspect: 2.39}"; the burn-in in the bottom bar never broke the
+detection. offline.colour per shot (display offline, single shot): INFO only in every case
+(exposure -0.07..+0.08 to -0.22 stops vs the offline's look), never WARN.
+
 ## Known limits / open
 - Partial-frame confusion (one comp element in the wrong space) is outvoted by the robust
   whole-frame fit: not detected. Tile-wise fits are the next step if needed.
-- Single-shot finals: no neighbours; only the whole-job note (scene-referred offline).
+- Single-shot finals: no neighbours; the per-shot INFO (display offline) and the whole-job note
+  (scene-referred offline). Colour errors of a single shot are source.colour's job (D41, needs
+  the plates).
 - Real offlines' per-shot grading spread is unknown: the surrogate uses 0.08 stop / 2 %; the
   quartile-based limits adapt, but calibrate on a real job before trusting the defaults.
 - "linear S-Log3/SGamut3.Cine" offline of the original job was read as an S-Log3-ENCODED

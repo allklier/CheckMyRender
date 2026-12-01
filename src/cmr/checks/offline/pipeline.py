@@ -294,13 +294,29 @@ def pick_frames(rec_in, rec_out, exclude, k, margin=2) -> list[int]:
     return [int(ok[i]) for i in np.linspace(0, len(ok) - 1, k).round().astype(int)]
 
 
-def shot_samples(ctx, frames, transform, off_path, res, rec_list, m, width, seed) -> tuple:
-    """Aligned samples of one mapped shot: (f [N, 3] reference domain, o [N, 3] reference
-    domain, src [N, 3] final view codes for the noise floor, align metrics)."""
-    import cv2
-    from akcommon.editorial.align.masks import resize_bool
+def shot_pairs(ctx, frames, transform, prep, idx, rec_list, m, width) -> dict:
+    """Decoded and aligned frame pairs of one mapped shot (cached on `prep`: offline.colour and
+    offline.content share them): {off [K, oh, ow, 3] offline codes, fin_ref [K, ...] reference
+    domain, fin_view (offline codes), hold [K, oh, ow] (overlays + matte + ignore regions,
+    True = leave out), al (akcommon ShotAlignment), rec_list}. ShotSkip when it cannot be had."""
+    key = (idx, tuple(rec_list), width)
+    if key in prep.pairs:
+        got = prep.pairs[key]
+        if isinstance(got, ShotSkip):
+            raise got
+        return got
+    try:
+        prep.pairs[key] = _shot_pairs(ctx, frames, transform, prep, rec_list, m, width)
+    except ShotSkip as e:
+        prep.pairs[key] = e
+        raise
+    return prep.pairs[key]
+
+
+def _shot_pairs(ctx, frames, transform, prep, rec_list, m, width) -> dict:
     from akcommon.editorial.align.shot import AlignParams, align_frames
-    from akcommon.editorial.align.solve import footprint, warp_to_record
+    from . import matte as Mt
+    off_path = prep.off_path
     off = []
     for r in rec_list:
         a = offline_frames(off_path, width, r, 1, ctx.ffmpeg_bin, ctx.ffprobe_bin)
@@ -322,15 +338,28 @@ def shot_samples(ctx, frames, transform, off_path, res, rec_list, m, width, seed
         fin_ref.append(ref.astype(np.float32))
         fin_view.append(np.clip(transform.ref_to_offline_code(ref), 0, 1).astype(np.float32))
     fin_ref, fin_view = np.stack(fin_ref), np.stack(fin_view)
-    hold = np.stack([holdout_at(res, r, (ow, oh)) for r in rec_list])
+    excl = Mt.exclusion_mask((ow, oh), prep.matte, prep.declared, prep.ignore)
+    hold = np.stack([holdout_at(prep.res, r, (ow, oh)) | excl for r in rec_list])
     al = align_frames(fin_view, off, holdout=hold, params=AlignParams(), device="cpu")
+    return {"off": off, "fin_ref": fin_ref, "fin_view": fin_view, "hold": hold, "al": al,
+            "rec_list": list(rec_list), "excluded_share": round(float(excl.mean()), 4)}
+
+
+def shot_samples(pairs, transform, seed) -> tuple:
+    """Aligned samples of one mapped shot: (f [N, 3] reference domain, o [N, 3] reference
+    domain, src [N, 3] final view codes for the noise floor, align metrics)."""
+    import cv2
+    from akcommon.editorial.align.masks import resize_bool
+    from akcommon.editorial.align.solve import footprint, warp_to_record
+    off, fin_ref, fin_view, hold, al = (pairs[k] for k in ("off", "fin_ref", "fin_view", "hold", "al"))
+    oh, ow = off.shape[1:3]
     if al.failed:
         raise ShotSkip("the final could not be aligned to the offline")
     rng = np.random.default_rng(seed)
     fs, os_, srcs = [], [], []
     k_blur = (BLUR, BLUR)
     src_size = (fin_ref.shape[2], fin_ref.shape[1])
-    for k in range(len(rec_list)):
+    for k in range(len(off)):
         A = al.affine_px[k]
         if not np.isfinite(A).all():
             continue
@@ -353,11 +382,45 @@ def shot_samples(ctx, frames, transform, off_path, res, rec_list, m, width, seed
         os_.append(transform.offline_to_ref(o_code.reshape(-1, 3)[idx]))
         srcs.append(wv.reshape(-1, 3)[idx])
     if not fs or sum(len(x) for x in fs) < 500:
-        raise ShotSkip("too few usable pixels after masking (overlays, VFX, clipping)")
+        raise ShotSkip("too few usable pixels after masking (overlays, matte, VFX, clipping)")
     met = al.metrics
-    info = {"frames": len(rec_list), "reg_error_px": met.get("reg_error_px_median"),
-            "masked_share": met.get("masked_share"), "residual_share": met.get("residual_share")}
+    info = {"frames": len(off), "reg_error_px": met.get("reg_error_px_median"),
+            "masked_share": met.get("masked_share"), "residual_share": met.get("residual_share"),
+            "excluded_share": pairs["excluded_share"]}
     return np.concatenate(fs), np.concatenate(os_), np.concatenate(srcs), info
+
+
+def shot_content(pairs, **kw) -> dict:
+    """offline.content per shot (D42): edge_match on every aligned frame pair (the final warped
+    onto the offline and seen in its code values; matte, overlays, ignore regions and the area
+    outside the final's footprint left out) -> {share, frames [{frame, share, energy}], ...}.
+    A shot that cannot be aligned has share 0 (nothing of the offline found)."""
+    from akcommon.editorial.align.masks import resize_bool
+    from akcommon.editorial.align.solve import footprint, warp_to_record
+    from . import content as Ct
+    off, fin_view, hold, al = (pairs[k] for k in ("off", "fin_view", "hold", "al"))
+    oh, ow = off.shape[1:3]
+    if al.failed:
+        return {"share": 0.0, "aligned": False, "frames": []}
+    src_size = (fin_view.shape[2], fin_view.shape[1])
+    per = []
+    for k in range(len(off)):
+        A = al.affine_px[k]
+        if not np.isfinite(A).all():
+            continue
+        wv = warp_to_record(fin_view[k], A, (ow, oh))
+        use = footprint(A, src_size, (ow, oh), margin_px=2) & ~hold[k] \
+            & resize_bool(al.valid[k], (ow, oh))                  # akcommon's own bars too
+        r = Ct.edge_match(off[k], wv, use, **kw)
+        r.pop("ncc", None)
+        r["frame"] = pairs["rec_list"][k]
+        per.append(r)
+    share = Ct.shot_share(per)
+    return {"share": None if share is None else round(share, 4), "aligned": True,
+            "frames": [{"frame": x["frame"], "share": None if x["share"] is None else round(x["share"], 4),
+                        "tiles": x["tiles_judged"], "tiles_matching": x["tiles_matching"]} for x in per],
+            "reg_error_px": al.metrics.get("reg_error_px_median"),
+            "excluded_share": pairs["excluded_share"]}
 
 
 _OFF_W: dict = {}
@@ -389,31 +452,72 @@ class Settings:
     residual_factor: float = 3.0
 
 
-def run(ctx, frames, st: Settings) -> dict:
-    """The whole analysis; returns {shots: [ShotResult], verdicts..., job...} for check.py."""
+@dataclass
+class Prepared:
+    """What offline.colour and offline.content share in one run (cached, see prepare()): the
+    offline (a temp copy for image sequences), its stringout analysis and shots, the mapping of
+    offline shots onto the final, the matte, and the aligned frame pairs per shot."""
+    tmp: object                      # tempfile.TemporaryDirectory holding the offline copy
+    off_path: str
+    off_first: int
+    res: dict
+    off_shots: list
+    maps: list
+    out: dict
+    matte: dict | None
+    declared: object = None
+    ignore: list = field(default_factory=list)
+    pairs: dict = field(default_factory=dict)
+
+
+_PREP: dict = {}
+
+
+def prepare(ctx, frames, transform: cs.Transform, analysis_width: int) -> Prepared:
+    """The shared first steps (offline copy, matte, cuts, final scan, shot mapping), computed
+    once per (final, offline, colour spaces, width) and kept for the other offline check of the
+    same run (one entry; a new key releases the old one and its temp folder)."""
+    off = ctx.inputs.offline
+    key = (str(ctx.media.path), off["file"], off.get("offset"), off.get("edit"),
+           ctx.inputs.edit, transform.final.name, transform.offline.name, analysis_width,
+           repr(off.get("matte")), repr(off.get("ignore_regions")))
+    if key in _PREP:
+        return _PREP[key]
+    for old in _PREP.values():
+        old.tmp.cleanup()
+    _PREP.clear()
+    keep = tempfile.TemporaryDirectory(prefix="cmr_offline_src_")
+    try:
+        prep = _prepare(ctx, frames, transform, analysis_width, off, keep)
+    except BaseException:
+        keep.cleanup()
+        raise
+    _PREP[key] = prep
+    return prep
+
+
+def _prepare(ctx, frames, transform, analysis_width, off, keep) -> Prepared:
+    from akcommon.editorial.match import map_shots
+    from . import matte as Mt
     import torch
     # one torch thread: torch 2.8 (conda-forge CPU build) hit an INTERNAL ASSERT in boolean-mask
     # indexing (TensorAdvancedIndexing.cpp, thread_count_nonzero) inside akcommon's residual
     # masks on 2 of 8 surrogate runs with more threads; torch's share of the run is small
     torch.set_num_threads(1)
-    transform = cs.Transform(st.final_space, st.offline_space)
-    off = ctx.inputs.offline
     tl = ctx.timeline
-    out: dict = {"transform": {"final": st.final_space.name, "final_from": st.final_space_source,
-                               "offline": st.offline_space.name}}
-    with tempfile.TemporaryDirectory(prefix="cmr_offline_src_") as keep:
-        with log.phase(LOG, "offline source"):
-            off_path, off_first, out["offline_source"] = offline_copy(
-                off, Path(keep), tl.fps, ctx.ffmpeg_bin, ctx.ffprobe_bin,
-                max(2 * st.analysis_width, MATCH_WIDTH))
-        return _run(ctx, frames, st, transform, off, off_path, off_first, out)
-
-
-def _run(ctx, frames, st, transform, off, off_path, off_first, out) -> dict:
-    from akcommon.editorial.match import map_shots
-    from akcommon.editorial.noise import combine_floors, shot_floor
-    import torch
-    tl = ctx.timeline
+    out: dict = {"transform": {"final": transform.final.name, "offline": transform.offline.name}}
+    with log.phase(LOG, "offline source"):
+        off_path, off_first, out["offline_source"] = offline_copy(
+            off, Path(keep.name), tl.fps, ctx.ffmpeg_bin, ctx.ffprobe_bin,
+            max(2 * analysis_width, MATCH_WIDTH))
+    with log.phase(LOG, "offline matte"):
+        try:
+            matte = Mt.detect_offline(off, analysis_width, ctx.ffmpeg_bin, ctx.ffprobe_bin)
+        except Exception as e:       # no detection: declared bars and regions still apply
+            LOG.warning("offline matte not detected: %s", e)
+            matte = None
+    out["matte"] = {"detected": matte, "declared": off.get("matte"),
+                    "ignore_regions": off.get("ignore_regions") or []}
     with log.phase(LOG, "offline stringout"):
         res = stringout(off_path, ctx.ffmpeg_bin, ctx.ffprobe_bin, ctx.threads)
     n_off = int(res["frames"])
@@ -454,28 +558,80 @@ def _run(ctx, frames, st, transform, off, off_path, off_first, out) -> dict:
                       "order_violations": len(minfo["order_violations"]), "found_between": gaps,
                       "placed_by_offset": placed,
                       "final_shots_not_found": [list(fin_shots[j]) for j in minfo["extra_del_shots"]]}
-    results: list[ShotResult] = []
-    k = st.frames_per_shot
-    for idx, (s, m) in enumerate(zip(off_shots, maps)):
-        r = ShotResult(idx, (s["rec_in"], s["rec_out"]), None)
-        results.append(r)
+    return Prepared(keep, off_path, off_first, res, off_shots, maps, out, matte,
+                    off.get("matte"), off.get("ignore_regions") or [])
+
+
+def mapped_shots(frames, prep, k):
+    """(index, offline shot, map, final range or None, skip reason or None, picked record
+    frames) for every offline shot."""
+    for idx, (s, m) in enumerate(zip(prep.off_shots, prep.maps)):
         if m.offset is None:
-            r.skip = "not found in the final"
+            yield idx, s, m, None, "not found in the final", []
             continue
         a = max(0, s["rec_in"] + m.offset)
         b = min(frames.count, s["rec_out"] + m.offset)
-        r.final = (a, b)
         if b <= a:
-            r.skip = "maps outside the final"
+            yield idx, s, m, (a, b), "maps outside the final", []
+            continue
+        recs = [x for x in pick_frames(s["rec_in"], s["rec_out"], s["exclude"], k)
+                if 0 <= x + m.offset < frames.count]
+        yield idx, s, m, (a, b), None, recs
+
+
+def run_content(ctx, frames, st: "Settings", **kw) -> dict:
+    """offline.content (D42): per mapped shot the share of the offline's edges the render
+    reproduces. -> {shots: [{shot, offline, final, share, ...}], matte, mapping, offset}."""
+    transform = cs.Transform(st.final_space, st.offline_space)
+    prep = prepare(ctx, frames, transform, st.analysis_width)
+    out = {k: prep.out.get(k) for k in ("matte", "mapping", "offset", "transform",
+                                        "offline_source")}
+    shots = []
+    for idx, s, m, fin, skip, recs in mapped_shots(frames, prep, st.frames_per_shot):
+        r = {"shot": idx + 1, "offline_frames": [s["rec_in"], s["rec_out"]],
+             "final_frames": list(fin) if fin else None}
+        shots.append(r)
+        if skip:
+            r["skip"] = skip
+            continue
+        if not m.confident:
+            r["mapping_notes"] = list(m.notes) + ["mapping not confident"]
+        try:
+            with log.phase(LOG, f"shot {idx + 1} content"):
+                r.update(shot_content(shot_pairs(ctx, frames, transform, prep, idx, recs, m,
+                                                 st.analysis_width), **kw))
+        except ShotSkip as e:
+            r["skip"] = str(e)
+        except Exception as e:     # one shot must not take the whole check down
+            LOG.error("shot %d: content analysis failed", idx + 1, exc_info=True)
+            r["skip"] = f"analysis failed: {type(e).__name__} (details in the log)"
+    out["shots"] = shots
+    return out
+
+
+def run(ctx, frames, st: Settings) -> dict:
+    """offline.colour: the whole analysis; returns {shots: [ShotResult], verdicts..., job...}."""
+    import torch
+    from akcommon.editorial.noise import combine_floors, shot_floor
+    transform = cs.Transform(st.final_space, st.offline_space)
+    prep = prepare(ctx, frames, transform, st.analysis_width)
+    out = dict(prep.out)
+    out["transform"] = {"final": st.final_space.name, "final_from": st.final_space_source,
+                        "offline": st.offline_space.name}
+    torch.set_num_threads(1)
+    results: list[ShotResult] = []
+    for idx, s, m, fin, skip, recs in mapped_shots(frames, prep, st.frames_per_shot):
+        r = ShotResult(idx, (s["rec_in"], s["rec_out"]), fin)
+        results.append(r)
+        if skip:
+            r.skip = skip
             continue
         if not m.confident:
             r.align["mapping_notes"] = list(m.notes) + ["mapping not confident"]
-        recs = [x for x in pick_frames(s["rec_in"], s["rec_out"], s["exclude"], k)
-                if 0 <= x + m.offset < frames.count]
         try:
             with log.phase(LOG, f"shot {idx + 1} samples"):
-                f, o, src, info = shot_samples(ctx, frames, transform, off_path, res, recs, m,
-                                               st.analysis_width, seed=idx)
+                pairs = shot_pairs(ctx, frames, transform, prep, idx, recs, m, st.analysis_width)
+                f, o, src, info = shot_samples(pairs, transform, seed=idx)
         except ShotSkip as e:
             r.skip = str(e)
             continue
@@ -531,6 +687,9 @@ def _run(ctx, frames, st, transform, off, off_path, off_first, out) -> dict:
                             "best_error": (ex.get("best") or {}).get("error")}
         if why:
             r.align["describe"] = F.describe(transform, r.fit.f, r.fit.M, ref)
+    ident = np.concatenate([np.eye(3), np.zeros((3, 1))], axis=1)
+    for r in good:    # informational per shot (D36 addendum): final vs offline as declared
+        r.align["vs_offline"] = F.describe(transform, r.fit.f, r.fit.M, ident)
     if good:          # whole job against the declared spaces (identity relationship expected)
         pool_f = np.concatenate([r.fit.f[:: max(1, len(r.fit.f) // 4000)] for r in good])
         Mc = F.consensus(r.fit.M for r in good)

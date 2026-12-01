@@ -10,8 +10,13 @@
         edit: offline/offline_v3.xml        # its edit (optional)
         colour: rec709                      # default: display-referred Rec.709 / BT.1886 (D36)
         offset: 8                           # render frame = offline frame + offset (default 0)
+        matte: {aspect: 2.39}               # expected letterbox/pillarbox (or `none`; D36 addendum)
+        ignore_regions:                     # more areas to leave out (frame fractions)
+          - {x0: 0.0, y0: 0.0, x1: 0.2, y1: 0.1}
       mattes:                               # EXR sequences, paired with the final by frame number
         - {folder: ../precomp/mattes, pattern: "sh010_matte.####.exr", channel: A, offset: 1}
+      sources:                              # source plates (D41): EXR sequences
+        - {file: ../plates/sh010_e01.####.exr, colour: lin_sgamut3cine, offset: 0}
 
 Frame offsets (D38 addendum): `offset` = render frame - input frame, by frame NUMBER (a
 sequence's number, a movie's file frame index); integer, may be negative. Handles: an offline
@@ -79,10 +84,45 @@ class MatteInput:
 
 
 @dataclass
+class SourceInput:
+    """A source plate (D41): an EXR sequence the render was comped from. `colour` = its colour
+    space name (None = the render's working space); render frame = source frame + offset."""
+    file: str
+    colour: str | None = None
+    offset: int | None = None
+
+    @property
+    def name(self) -> str:
+        """The sequence's name (name.####.exr), also when `file` is a folder or one frame."""
+        from .sequence import SequenceError, open_sequence
+        try:
+            return open_sequence(self.file, read_headers=False).display
+        except (SequenceError, OSError):
+            return Path(self.file).name
+
+    def sequence(self):
+        from .sequence import open_sequence
+        return open_sequence(self.file)
+
+    def frames(self):
+        from .analysis import ExrFrames
+        return ExrFrames(self.sequence())
+
+    def pair(self, media, final_index: int, seq) -> int | None:
+        """Source FILE frame index for the render's file frame index (as MatteInput.pair)."""
+        n = (media.sequence.first + final_index) if media.kind == "sequence" \
+            else seq.first + final_index
+        n -= self.offset or 0
+        return n - seq.first if n in seq.names else None
+
+
+@dataclass
 class JobInputs:
     edit: str | None = None
-    offline: dict | None = None            # {file, edit (or None), colour, offset, sequence}
+    offline: dict | None = None            # {file, edit (or None), colour, offset, sequence
+                                           #  [, matte, ignore_regions]}
     mattes: list[MatteInput] = field(default_factory=list)
+    sources: list[SourceInput] = field(default_factory=list)
 
     @classmethod
     def from_settings(cls, d: dict | None) -> "JobInputs | None":
@@ -92,16 +132,23 @@ class JobInputs:
         return cls(edit=d.get("edit"), offline=d.get("offline"),
                    mattes=[MatteInput(m["folder"], m["pattern"], m.get("channel") or
                                       DEFAULT_MATTE_CHANNEL, m.get("offset"))
-                           for m in d.get("mattes") or []])
+                           for m in d.get("mattes") or []],
+                   sources=[SourceInput(s["file"], s.get("colour"), s.get("offset"))
+                            for s in d.get("sources") or []])
 
     def has(self, name: str) -> bool:
-        return bool({"edit": self.edit, "offline": self.offline, "mattes": self.mattes}.get(name))
+        return bool({"edit": self.edit, "offline": self.offline, "mattes": self.mattes,
+                     "sources": self.sources}.get(name))
 
     def given(self) -> dict:
-        """For the report (1.6 `inputs.given`)."""
-        return {"edit": self.edit, "offline": self.offline,
-                "mattes": [{"folder": m.folder, "pattern": m.pattern, "channel": m.channel,
-                            "offset": m.offset} for m in self.mattes]}
+        """For the report (1.6 `inputs.given`; `sources` only when given)."""
+        out = {"edit": self.edit, "offline": self.offline,
+               "mattes": [{"folder": m.folder, "pattern": m.pattern, "channel": m.channel,
+                           "offset": m.offset} for m in self.mattes]}
+        if self.sources:
+            out["sources"] = [{"file": s.file, "colour": s.colour, "offset": s.offset}
+                              for s in self.sources]
+        return out
 
     def read_edit(self, which: str = "edit", fps: Fraction | None = None):
         """akcommon.editorial.editxml.Edit of the job edit (`which="edit"`) or the offline's

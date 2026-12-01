@@ -26,8 +26,16 @@ checks:
     date: {mode: window, window_days: 30, severity: warn}
 
   # Against the editorial offline (D36). Needs inputs.offline. A single-shot render has no
-  # neighbour shots: only the whole-job note and the measured frame offset are reported.
+  # neighbour shots: per-shot colour against a display offline is informational (INFO), plus
+  # the whole-job note (scene-referred offline) and the measured frame offset.
   offline.colour: {severity: warn}
+  # Letterbox/pillarbox of the offline vs inputs.offline.matte (D36 addendum)
+  offline.matte: {severity: warn}
+  # Share of the offline's structure the render reproduces, per shot type (D42)
+  offline.content: {severity: warn}
+  # Source plates (D41): colour relationship per plate, plate frame offsets
+  source.colour: {severity: warn}
+  inputs.source_offset: {severity: warn}
 
   # Which picture frames have a matte / offline frame after the offset: one INFO line per input
   inputs.coverage: {}

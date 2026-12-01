@@ -24,7 +24,9 @@ SPEC_SCHEMA = {
             "filename_regex": {"type": "string", "minLength": 1},
             # Python regex, re.fullmatch on a version FOLDER name, with a named group
             # `version` (digits): what job.yaml `input: {kind: sequence, pick: latest}` sorts by
-            "folder_regex": {"type": "string", "minLength": 1}}},
+            "folder_regex": {"type": "string", "minLength": 1},
+            # D42: plain | split_screen | comp (usually set in the job file's job: section)
+            "shot_type": {"enum": ["plain", "split_screen", "comp"]}}},
         "video": {"type": "object", "properties": {
             "width": _opt_int,          # null = not specified, not checked (also below)
             "height": _opt_int,
@@ -69,7 +71,8 @@ JOB_SCHEMA = {
         # D31: the job file as the entry point. job.id = short job id (waivers, reports); the
         # file names its spec sheet, profile (stock name or path), waiver file and report
         # folder; relative paths resolve from the job file's folder; CLI options override.
-        "job": {"type": "object", "properties": {"id": {"$ref": "#/$defs/job_id"}}},
+        "job": {"type": "object", "properties": {"id": {"$ref": "#/$defs/job_id"},
+                                                 "shot_type": {"$ref": "#/$defs/shot_type"}}},
         "spec": {"type": "string", "minLength": 1},
         "profile": {"type": "string", "minLength": 1},
         "waivers": {"type": "string", "minLength": 1},
@@ -102,7 +105,18 @@ JOB_SCHEMA = {
                         "colour": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9_.+-]*$"},
                         # D38 addendum: render frame = offline frame + offset (handles, slate
                         # inserted after the comp); may be negative; default 0
-                        "offset": {"type": "integer"}}},
+                        "offset": {"type": "integer"},
+                        # D36 addendum: the offline's expected letterbox/pillarbox matte (solid
+                        # bars): `none`, or the picture aspect inside the bars ({aspect: 2.39});
+                        # checked by offline.matte, excluded from every offline comparison
+                        "matte": {"oneOf": [
+                            {"const": "none"},
+                            {"type": "object", "additionalProperties": False,
+                             "required": ["aspect"],
+                             "properties": {"aspect": {"type": "number", "exclusiveMinimum": 0}}}]},
+                        # other areas to exclude from the offline comparisons (burn-ins outside
+                        # the bars, logos), frame fractions as slate templates: {x0, y0, x1, y1}
+                        "ignore_regions": {"type": "array", "items": {"$ref": "#/$defs/region"}}}},
                 "mattes": {
                     "type": "array", "items": {
                         "type": "object", "additionalProperties": False,
@@ -113,6 +127,18 @@ JOB_SCHEMA = {
                             "pattern": {"type": "string", "minLength": 1, "pattern": "^[^/]+$"},
                             "channel": {"type": "string", "minLength": 1},
                             # render frame = matte frame + offset (D38 addendum); default 0
+                            "offset": {"type": "integer"}}}},
+                # D41: the source plates the render was comped from (EXR sequences), each in
+                # its own colour space (default: the render's working space); render frame =
+                # source frame + offset
+                "sources": {
+                    "type": "array", "items": {
+                        "type": "object", "additionalProperties": False, "required": ["file"],
+                        "properties": {
+                            # name.####.exr, name.%04d.exr, one frame, or a folder with one sequence
+                            "file": {"type": "string", "minLength": 1},
+                            "colour": {"type": "string",
+                                       "pattern": "^[A-Za-z0-9][A-Za-z0-9_.+-]*$"},
                             "offset": {"type": "integer"}}}}}},
         "deliverables": {
             "type": "object", "additionalProperties": False,
@@ -136,7 +162,14 @@ JOB_SCHEMA = {
                 "expect": {"type": "object"}}},
     },
     # letters, digits, `_`, `-`, `.`; "*" is reserved for cross-job waivers
-    "$defs": {"job_id": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$"}},
+    "$defs": {"job_id": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$"},
+              # D42: what the render is relative to the offline (offline.content thresholds);
+              # not set = inferred from inputs.sources (two or more = split_screen, else plain)
+              "shot_type": {"enum": ["plain", "split_screen", "comp"]},
+              "region": {"type": "object", "additionalProperties": False,
+                         "required": ["x0", "y0", "x1", "y1"],
+                         "properties": {k: {"type": "number", "minimum": 0, "maximum": 1}
+                                        for k in ("x0", "y0", "x1", "y1")}}},
 }
 
 PROFILE_SCHEMA = {
@@ -280,7 +313,9 @@ REPORT_SCHEMA = {
                                  "additionalProperties": False,
                                  "properties": {"edit": {"type": ["string", "null"]},
                                                 "offline": {"type": ["object", "null"]},
-                                                "mattes": {"type": "array"}}},
+                                                "mattes": {"type": "array"},
+                                                # D41, additive: only when sources are given
+                                                "sources": {"type": "array"}}},
                        "used": {"type": "object", "additionalProperties": {
                            "type": "array", "items": {"type": "string"}}}}},
         "waivers": {"type": "object",   # present only with `cmr check --waivers FILE`

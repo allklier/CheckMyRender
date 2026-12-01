@@ -45,11 +45,11 @@ INSTALL_HINT = "install the analysis tier: install.sh --with-analysis"
 TIER_MODULES = {"numpy": "arrays", "OpenImageIO": "EXR frames", "cv2": "OpenCV",
                 "torch": "PyTorch", "akcommon": "movie frames, edit lists (akcommon)"}
 FRAME_MODULES = {"file": ("numpy", "akcommon"), "sequence": ("numpy", "OpenImageIO")}
-INPUT_NAMES = ("edit", "offline", "mattes")
+INPUT_NAMES = ("edit", "offline", "mattes", "sources")
 # modules an input needs before a check can use it (edit lists: akcommon.editorial.editxml;
-# matte sequences: OpenImageIO; the offline is a movie: akcommon.editorial.decode)
+# matte and source sequences: OpenImageIO; the offline is a movie: akcommon.editorial.decode)
 INPUT_MODULES = {"edit": ("akcommon",), "offline": ("numpy", "akcommon"),
-                 "mattes": ("numpy", "OpenImageIO")}
+                 "mattes": ("numpy", "OpenImageIO"), "sources": ("numpy", "OpenImageIO")}
 FAST_FRAME_STEP = 5        # quality fast: every 5th frame (as blanking, D14)
 
 
