@@ -11,7 +11,8 @@
             No FILE: the job file's `input:` picks the file (highest `version` group of the
             spec's job.filename_regex); FILE arguments win over it.
             Shot list (job.yaml `shots:`, cmr.shots): --shot NAME | --shots A,B | --all-shots
-            (one report per shot, BATCH summary, exit = worst).
+            (one report per shot, BATCH summary, exit = worst); --jobs N checks N shots at a
+            time in worker processes (cmr.batch).
   cmr shots list [SHOT...] [--job J | --job-dir D | --no-job]
   cmr job init SHOT_ROOT [--job-dir DIR] [--shot NAME] [--depth N]
   cmr waive REPORT.json [--finding N ... | --all-check CHECK_ID] --reason TEXT [--expires D]
@@ -61,7 +62,7 @@ REPORT_LATEST = "cmr_report_latest.json"   # copy of the newest report in the -o
 LOG = log.get("cli")
 # option values / bare words that are never private (kept verbatim in the logged command line)
 SAFE_OPTS = {"--mode", "--fail-on", "--log-level", "--report", "--filter-threads", "--quality",
-             "--max-findings", "--finding", "--max-severity", "--edge", "--channel", "--class",
+             "--max-findings", "--jobs", "--finding", "--max-severity", "--edge", "--channel", "--class",
              "--region", "--raster",
              "-n", "--last", "--depth"}
 SAFE_WORDS = {"check", "waive", "probe", "profiles", "list", "show", "doctor", "logs", "path",
@@ -225,6 +226,9 @@ def pick_job_input(a, js: dict | None, spec: dict) -> dict | None:
 def cmd_check(a) -> int:
     if getattr(a, "all_shots", False) or getattr(a, "shots", None):
         return check_batch(a)
+    if getattr(a, "jobs", 1) > 1:
+        print("note: --jobs applies to --shots/--all-shots only; checking one run",
+              file=sys.stderr)
     return check_one(a)
 
 
@@ -305,8 +309,12 @@ def check_one(a) -> int:
                  sum(map(waivers.is_category, wlist)), len(foreign))
     mode_threads = runmode.apply(a.mode)
     threads = a.filter_threads if a.filter_threads is not None else mode_threads
+    cap = getattr(a, "thread_cap", None)    # a --jobs worker: its share of the CPUs (cmr.batch)
+    if cap and a.filter_threads is None:
+        threads = min(threads or engine.default_filter_threads(), cap)
     LOG.info("run mode %s: filter threads %s (%s), %s", a.mode, threads or engine.default_filter_threads(),
-             "--filter-threads" if a.filter_threads is not None else "mode" if mode_threads
+             "--filter-threads" if a.filter_threads is not None else
+             f"--jobs worker, {cap} CPU(s)" if cap else "mode" if mode_threads
              else "engine default", log.limits())
     if filters is None:
         filters = engine.available_filters(a.ffmpeg)
@@ -399,21 +407,57 @@ def check_batch(a) -> int:
               (Path(path).resolve().parent / Path(raw_out).expanduser()).resolve()
               if raw_out and "{shot" not in raw_out else
               Path(".") if a.report == "json" and not raw_out else None)
-    LOG.info("batch: %d shot(s), %d skipped; reports %s", len(names), len(skipped),
-             "per shot (job output)" if shared is None else "subfolder per shot")
-    done = []
-    for k, name in enumerate(names, 1):
-        print(f"=== SHOT {name} ({k} of {len(names)}) ===", flush=True)
+    n_jobs = min(a.jobs, len(names)) if names else 1
+    LOG.info("batch: %d shot(s), %d skipped; reports %s; %d worker process(es)", len(names),
+             len(skipped), "per shot (job output)" if shared is None else "subfolder per shot",
+             n_jobs)
+
+    def shot_ns(name):
         b = argparse.Namespace(**vars(a))
         b.shot, b.shots, b.all_shots, b.files = name, None, False, []
         if shared is not None:
             b.output = str(shared / name)
-        _LAST_ERROR[0] = None
-        rc = check_one(b)
-        r = b.result
-        done.append((name, rc, r["worst"] if r else "ERROR",
-                     (f"report: {r['report']}" if r["report"] else "") if r else
-                     (_LAST_ERROR[0] or "error (see above)").splitlines()[0]))
+        return b
+
+    def line(name, rc, r, err):
+        return (name, rc, r["worst"] if r else "ERROR",
+                (f"report: {r['report']}" if r["report"] else "") if r else
+                (err or "error (see above)").splitlines()[0])
+
+    done = []
+    if n_jobs <= 1:
+        for k, name in enumerate(names, 1):
+            print(f"=== SHOT {name} ({k} of {len(names)}) ===", flush=True)
+            b = shot_ns(name)
+            _LAST_ERROR[0] = None
+            rc = check_one(b)
+            done.append(line(name, rc, b.result, _LAST_ERROR[0]))
+    else:
+        from . import batch
+        per = batch.worker_threads(n_jobs)
+        runmode.apply(a.mode)      # the workers start with the mode's priority (they re-apply it)
+        LOG.info("batch: %d workers, %d CPU(s) each (of %d); thread env %s", n_jobs, per,
+                 batch.cpus(), batch.thread_env(per))
+        print(f"running {len(names)} shot(s) in {n_jobs} worker processes ({per} CPU(s) each); "
+              "each shot is printed when it finishes", file=sys.stderr, flush=True)
+        work = []
+        for name in names:
+            b = shot_ns(name)
+            b.thread_cap = per
+            work.append((name, vars(b)))
+        got: dict[int, tuple] = {}
+        for n_done, (k, name, r) in enumerate(batch.run_parallel(work, n_jobs, per), 1):
+            print(f"=== SHOT {name} ({k + 1} of {len(names)}; finished {n_done} of "
+                  f"{len(names)}) ===", flush=True)
+            sys.stderr.write(r["err"])
+            sys.stderr.flush()
+            sys.stdout.write(r["out"])
+            if r["error"] and r["error"].startswith(("internal error", "worker failed")):
+                print(f"error: {r['error']}", file=sys.stderr)
+            sys.stdout.flush()
+            got[k] = line(name, EXIT_ERROR if r["rc"] is None else r["rc"], r["result"],
+                          r["error"])
+        done = [got[k] for k in range(len(names))]
     print(f"BATCH {path}: {len(names)} shot(s)" + (f", skipped (shot list `skip`): "
                                                     f"{', '.join(skipped)}" if skipped else ""))
     for name, rc, worst, note in done:
@@ -887,6 +931,16 @@ def cmd_logs(a) -> int:
     return EXIT_PASS
 
 
+def _jobs(v: str) -> int:
+    try:
+        n = int(v)
+    except ValueError:
+        n = 0
+    if n < 1:
+        raise argparse.ArgumentTypeError(f"expected a whole number >= 1, got {v!r}")
+    return n
+
+
 def main(argv=None) -> int:
     # logging options, accepted before or after the subcommand (SUPPRESS: no default clobbering)
     lo = _Parser(add_help=False, argument_default=argparse.SUPPRESS)
@@ -954,6 +1008,10 @@ def main(argv=None) -> int:
     sg.add_argument("--all-shots", action="store_true",
                     help="check every shot of the shot list not marked `skip` (one report each, "
                          "a BATCH summary, exit code = the worst)")
+    c.add_argument("--jobs", type=_jobs, default=1, metavar="N",
+                   help="with --shots/--all-shots: check N shots at the same time in separate "
+                        "processes (default 1: one after the other); each shot is printed when "
+                        "it finishes, then the BATCH summary in shot-list order")
     c.add_argument("--max-findings", type=int, metavar="N",
                    help=f"list at most N problem findings per check, summarise the rest (still "
                         f"counted and in the exit code); 0 = all. Default {DEFAULT_MAX_FINDINGS}, "

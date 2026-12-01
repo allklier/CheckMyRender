@@ -223,8 +223,9 @@ class DarkFringe(AnalysisCheck):
     gamut or range change; negatives and > 1 kept; NaN kept), data window placed in the display
     window (outside = 0, overscan cut). Default channels R,G,B when all present, else all;
     `all_channels` lists the file's. `read_exr(path, channels)` is the single-frame helper.
-- Run integration: same `cmr check` run, after the ffmpeg pass (checks run in id order; analysis
-  checks have no taps). `--quality`, findings cap, waivers (category; per-finding fingerprints
+- Run integration: same `cmr check` run, after the ffmpeg pass (analysis checks have no taps;
+  since 2026-12-01 they run concurrently, see "Concurrent analysis checks" below; findings
+  still in id order). `--quality`, findings cap, waivers (category; per-finding fingerprints
   only for movie files), logging (paths redacted) apply unchanged. Run modes (D26): the decode
   ffmpeg and numpy inherit nice/limits; `ctx.threads` = the run's filter-thread budget (2 in
   background mode) for checks that set torch/OpenCV threads (not enforced by cmr).
@@ -242,6 +243,63 @@ class DarkFringe(AnalysisCheck):
   `not installed`; never a doctor problem. OIIO 2.5 has no `__version__` (VERSION_STRING used).
 - Caution for tests/tools: a user site-packages (e.g. numpy in ~/.local) leaks into a conda
   python; run env pythons with PYTHONNOUSERSITE=1 (the launcher uses `-I`).
+
+### Concurrent analysis checks, frame store, fast box shrink (2026-12-01)
+Results are IDENTICAL to running the checks one after the other (report JSON compared field by
+field on the 4K perf set, fast and high, against the pre-change code 558258b).
+- **Concurrency** (`engine.run_file`): checks with a `concurrency` key (AnalysisCheck: the
+  class attribute `concurrency_group`, default the check id; `offline.colour/content/matte`
+  share group `offline` because they share `pipeline.prepare()` / matte caches at module level)
+  run in a ThreadPoolExecutor, one task per group (the group's checks in profile order); all
+  other checks run in the main thread meanwhile. `engine.analysis_workers(budget, groups)` =
+  min(groups, thread budget) (budget = filter threads: engine default min(8, cpus/2), 2 in
+  background, the --jobs share, or --filter-threads); env `CMR_ANALYSIS_WORKERS=N` overrides
+  (1 = sequential, for diagnosis). Findings are collected in profile order after all tasks
+  end, so ordering never depends on which check finished first; `run_one` keeps the old body
+  (Skip / ConfigError / crash -> that check's SKIPPED / ERROR finding; per-check log lines
+  unchanged, from the worker thread). numpy, OpenCV and OpenImageIO release the GIL (measured:
+  8 threads give 3-5x on EXR decode and the box shrink).
+- **Library threads pinned** (`analysis.pin_threads`, in the main thread when the store opens
+  and at the start of every worker task): torch 1 thread, OpenCV = budget. Found while proving
+  identity: `torch.set_num_threads(1)` (offline.*, source.colour alignment) also sets numpy's
+  MKL BLAS threads, and np.linalg.lstsq gives different low bits with 1 vs 12 MKL threads
+  (verified with a probe), so before this change source.colour's numbers depended on whether
+  offline.colour had run before it (alphabetical order). OpenMP/MKL thread counts are PER
+  CALLING THREAD: pinning only in the main thread did not help (verified).
+- **Frame store** (`analysis.FrameStore`, `frame_store(threads)` context manager; active one in
+  `analysis._STORE[0]` during the analysis phase of one file, so ExrFrames from `open_frames`
+  and from job inputs (`MatteInput/SourceInput.frames()`) share it without a ctx): EXR reads at
+  REDUCED width (width < native) are kept by key (path, channels, width), LRU bounded by
+  `STORE_BYTES` (1 GiB; entries > budget/4 not kept); full-size reads (width None/native, e.g.
+  image.nonfinite) bypass it. A frame being decoded is decoded once (others wait on its Future);
+  get() always returns a COPY (a check changing its array in place cannot change another
+  check's input). Read-ahead: an ExrFrames read that continues the previous one of the same
+  (channels, width) by a step of 1..8 (either direction) prefetches the next `2 x threads`
+  frames on the store's pool (`threads` = budget); a failing read-ahead is dropped silently
+  (the real read raises as before). The log line `frame store: {miss, wait, hit, prefetch,
+  evicted}, peak N MB` closes each file. MovieFrames (offline movie, movie renders) unchanged.
+- **Box shrink** (`analysis._shrink`): `_box_sum` reproduces `np.add.reduceat` BIT FOR BIT
+  (numpy 2.5.5: reduceat = a0 + pairwise(a1..a(n-1)), numpy's pairwise sum with 8 accumulators
+  for 8 <= n <= 128, split above) with whole-plane vector adds: 10-25x faster at 4K
+  (0.33 s -> 0.014-0.10 s per RGB frame; it was 3x the EXR decode). Only exception: the SIGN of
+  a NaN produced inside a cell from +Inf + -Inf. The old definition stays as
+  `_shrink_reduceat`; `tests/unit/test_analysis_cache.py` compares both (cell sizes 1..300,
+  1-4 channels, NaN/Inf), so a numpy change that alters reduceat's order is caught.
+- Measured (16-CPU dev box, cpu-mode fast: OMP/MKL 12 threads; `tests/perf/make_perf_set.py`
+  4096x2304 half EXR, 151 frames + slate, offline 135 JPG, 1 matte, 2 plates; page-cached local
+  disk, so I/O latency of a network mount is NOT in these numbers): fast 128 -> 40 s, high
+  258 -> 138 s. Per check in seconds, old / new sequential (CMR_ANALYSIS_WORKERS=1) / new
+  concurrent (concurrent per-check times include CPU contention):
+  fast: offline.colour 61 / 12 / 15, inputs.matte_stability 45 / 26 / 37, source_offset
+  10 / 1.8 / 4.2, matte_offset 3.6 / 0.7 / 1.7, source.colour 3.3 / 1.2 / 4.5, nonfinite
+  2.5 / 2.5 / 5.8; whole file 128 / 47 / 41. high: offline.colour 67 / 15 / 25,
+  matte_stability 139 / 120 / 134, source_offset 23 / 5.3 / 11, matte_offset 6.9 / 1.4 / 4.8,
+  source.colour 8.3 / 3.0 / 14, nonfinite 12 / 12 / 24; whole file 260 / 160 / 138 (main pass
+  2.8-3.2 s in all). The critical path is now inputs.matte_stability's OWN compute (DIS
+  optical flow, Gaussian blurs, numpy reductions in comp/flicker.py; 28 s of CPU in fast,
+  single-threaded): parallelising its per-run analysis is the next lever (not done: outside
+  this round). Memory: Python peak RSS ~1.6-2.1 GB (store <= 1 GiB), ffmpeg main-pass child
+  peak ~4.6 GB, unchanged.
 
 ## Job `inputs:` (D38; report schema 1.6) - `inputs.py`, `config.job_inputs`
 - `inputs: {edit: PATH, offline: {file, edit, colour}, mattes: [{folder, pattern, channel}]}`
@@ -418,6 +476,52 @@ class DarkFringe(AnalysisCheck):
   only in `notes` (user rule: the expected count never comes from the render). Refuses to
   overwrite job.yaml/shots.csv; `protect.guard_output` on both targets. Tests:
   `tests/unit/test_shot_list.py`, `tests/unit/test_job_init.py`, `tests/test_shot_list_media.py`.
+
+### Parallel shots (`cmr check --jobs N`, 2026-12-01) - `batch.py`
+- `--jobs N` (int >= 1, default 1; usage error exit 3 otherwise) applies to `--shots` /
+  `--all-shots` only (with one run it prints a note and checks normally). N = 1 (or one shot)
+  is exactly the old sequential loop. N > 1: `batch.run_parallel` = ProcessPoolExecutor with
+  the **spawn** context (no fork: torch/OpenCV/OIIO thread pools; `python -m cmr` is safe
+  because multiprocessing never re-runs a `*.__main__` module in a spawned child:
+  multiprocessing/spawn.py line 256, Python 3.12.16), min(N,
+  shots) workers, each shot = `cli.check_one` on its own Namespace copy (`thread_cap` set).
+- Output: a worker's fd 1 / fd 2 are redirected to temp files for the shot (ffmpeg and C
+  libraries included); when the shot finishes the parent prints `=== SHOT name (k of n;
+  finished j of n) ===`, the shot's stderr, then its stdout. Then the BATCH lines in shot-list
+  order (identical to sequential). A crash inside check_one = that shot's ERROR (`internal
+  error: ...`, traceback in its block and the log), a dead worker process = `worker failed`;
+  the batch goes on (sequential mode still lets an unhandled exception end the run, D8).
+- Threads per worker (`batch.worker_threads`): per = max(1, cpus // N), cpus =
+  `len(os.sched_getaffinity(0))` (cpu_count on macOS). Env set in the worker initializer before
+  anything heavy is imported (`batch.THREAD_ENV`: OMP/MKL/OPENBLAS/NUMEXPR_NUM_THREADS,
+  OPENCV_FOR_THREADS_NUM, OPENIMAGEIO_THREADS = per; a variable the user set is kept). Verified
+  on the analysis env: OMP_NUM_THREADS -> torch.get_num_threads (2.8) and cv2.getNumThreads
+  (4.12, OpenMP framework); OPENIMAGEIO_THREADS -> OIIO `threads` and `exr_threads` (2.5.18);
+  numpy BLAS = MKL (libblas -> libmkl_rt). ffmpeg filter threads = min(mode or engine default,
+  per) unless `--filter-threads` (logged as `--jobs worker, N CPU(s)`); ctx.threads follows,
+  so cv2.setNumThreads(ctx.threads) and the stringout workers do too.
+- Run mode: the parent applies `--mode` before starting workers (children inherit nice/ionice/
+  RLIMIT_AS) and each worker re-applies it in check_one. RLIMIT_AS (background) is per process.
+- Log (D29): the parent's setup() rotates; workers get `log.worker_state()` (level, path,
+  privacy, salt, run id, redaction registry) and `log.setup_worker()` appends to the same file
+  WITHOUT rotating (a worker rotating would move the file under the parent's open fd). Run id
+  is SHARED: one `cmr check` invocation = one run, as in the sequential batch; lines of
+  different shots differ by pid and `file=`; report names keep `<date-time>_<run id>` (one
+  folder per shot, so no clash). Tests: `tests/unit/test_batch.py`, the two `parallel` tests in
+  `tests/test_shot_list_media.py` (identical reports and BATCH lines vs sequential, config error
+  per shot, one log file / one run id / two worker pids, no rotated file).
+- Measured (16-CPU dev box, 4 shots of the 4K perf set, `--mode background --quality fast`,
+  page-cached local disk): --jobs 1 151 s (316 % CPU), 2 106 s (612 %), 4 98 s (1080 %, 4
+  CPUs per worker; each shot 97 s instead of 37-40 s alone: CPU-bound). One shot in
+  background takes as long as in foreground (38 vs 40 s): the critical path is single-threaded.
+  Per shot ~120 CPU-seconds (fast), ~3 busy cores on average; memory per worker: Python
+  ~1.6-2.1 GB + the ffmpeg main pass ~4.6 GB at its start (all workers start their pass
+  together). Reports of every shot identical for N = 1, 2, 4, and equal to a foreground run
+  apart from `summary.mode`.
+- Suggested N on a 64-core workstation in background mode (EXTRAPOLATED from the 16-CPU
+  numbers, verify there): about cpus // 8 = 8 (~3 busy cores each = ~25 of 64 cores, leaving
+  the machine usable), but no more than free RAM / 8 GB (pass + Python per worker); 4 when
+  RAM is tight. Network mounts add read latency that more workers hide (not measured here).
 
 ## Job `input:` + spec `job.filename_regex` (report schema 1.5; 2026-10-27)
 - Job file `input: {folder (required), pattern (default "*"), pick (only `latest`)}`

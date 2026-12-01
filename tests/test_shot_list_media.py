@@ -86,3 +86,49 @@ def test_named_shots_with_shared_output_get_subfolders(job, tmp_path):
     assert rc == 0                                         # an explicitly named skip row runs
     assert latest(tmp_path / "out" / "AB_030")["summary"]["shot"] == "AB_030"
     assert latest(tmp_path / "out" / "AB_010")["summary"]["shot"] == "AB_010"
+
+
+@pytest.mark.smoke
+def test_parallel_shots_match_sequential(job, tmp_path, capsys):
+    """--jobs 2: identical reports, the same BATCH lines in shot-list
+    order, exit = worst; a shot whose render is missing is a config error for that shot only."""
+    (job / "shots.csv").write_text("shot,frames,skip,notes\nAB_010,12,,\nAB_020,12,,short\n"
+                                   "AB_030,12,,\nAB_099,12,,no render\n")
+    args = ["check", "--job", str(job / "job.yaml"), "--all-shots"]
+    rc1 = main(args + ["-o", str(tmp_path / "seq")])
+    seq = capsys.readouterr().out
+    rc2 = main(args + ["-o", str(tmp_path / "par"), "--jobs", "2"])
+    cap = capsys.readouterr()
+    assert rc1 == rc2 == 3                         # AB_099: config error (exit 3) is the worst
+    for shot in ("AB_010", "AB_020", "AB_030"):
+        a, b = latest(tmp_path / "seq" / shot), latest(tmp_path / "par" / shot)
+        assert a == b, shot              # reports carry no run stamp
+    batch = lambda out: [l.split("  report: ")[0] for l in out.splitlines()
+                         if l.startswith(("  SHOT", "BATCH RESULT"))]
+    assert batch(seq) == batch(cap.out)
+    assert [l for l in batch(cap.out) if l.startswith("  SHOT")] == [
+        "  SHOT AB_010  PASS (exit 0)", "  SHOT AB_020  FAIL (exit 2)",
+        "  SHOT AB_030  PASS (exit 0)", "  SHOT AB_099  ERROR (exit 3)  config error: "
+        + [l for l in cap.out.splitlines() if l.startswith("  SHOT AB_099")][0].split(
+            "config error: ", 1)[1]]
+    assert cap.out.count("=== SHOT ") == 4 and cap.out.count("JOB fict_prod SHOT") == 3
+    assert "config error:" in cap.err              # the shot's own stderr block is replayed
+
+
+@pytest.mark.smoke
+def test_parallel_shots_log_one_file_one_run(job, tmp_path, capsys):
+    """Workers append to the parent's log with the parent's run id (no rotation in workers)."""
+    import os
+    from cmr import log
+    logf = tmp_path / "cmr.log"
+    rc = main(["check", "--job", str(job / "job.yaml"), "--shots", "AB_010,AB_030",
+               "--jobs", "2", "-o", str(tmp_path / "out"), "--log-file", str(logf)])
+    capsys.readouterr()
+    assert rc == 0
+    lines = logf.read_text().splitlines()
+    runs = {l.split(" run=")[1].split()[0] for l in lines if " run=" in l}
+    pids = {l.split("[")[1].split("/")[0] for l in lines if "file done in" in l}
+    assert len(runs) == 1 and len(pids) == 2 and str(os.getpid()) not in pids
+    assert any("batch: 2 workers" in l for l in lines)
+    assert not list(tmp_path.glob("cmr.log.*"))
+    assert log.run_id() == runs.pop()

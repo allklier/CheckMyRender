@@ -36,6 +36,7 @@ def final_space_name(ctx) -> tuple[str, str]:
 @register
 class OfflineColour(AnalysisCheck):
     id = "offline.colour"
+    concurrency_group = "offline"     # shares pipeline.prepare() (module cache)
     default_severity = "warn"                # D36: shots to check, never FAIL by default
     requires_modules = ("numpy", "cv2", "torch", "akcommon")
     requires_inputs = ("offline",)
@@ -226,6 +227,7 @@ class OfflineContent(AnalysisCheck):
     design while the per-shot colour against a display offline is informational, and it is
     enabled per job on its own; both share one pipeline run (pipeline.prepare is cached)."""
     id = "offline.content"
+    concurrency_group = "offline"     # shares pipeline.prepare() (module cache)
     default_severity = "warn"
     requires_modules = ("numpy", "cv2", "torch", "akcommon")
     requires_inputs = ("offline",)
@@ -325,6 +327,7 @@ class OfflineMatte(AnalysisCheck):
     offline.content) whatever this check says; this check makes sure the matte is not accepted
     silently: as declared = PASS, not declared = INFO naming what was found, different = WARN."""
     id = "offline.matte"
+    concurrency_group = "offline"     # shares pipeline.prepare() (module cache)
     default_severity = "warn"
     requires_modules = ("numpy", "cv2", "akcommon")
     requires_inputs = ("offline",)

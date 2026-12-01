@@ -367,3 +367,29 @@ with `-o`; ~1 s).
   [--json OUT]` (CACHE outside the repo: clean mattes as float16 .npy, ~200 MB per shot; stock
   keys need CMR_COMP_STOCK / CMR_COMP_PLATE7, `--no-plates` without); results in
   src/cmr/checks/comp/CLAUDE.md "inputs.matte_stability".
+
+## Parallel shots (`cmr check --jobs N`) - tests
+`tests/unit/test_batch.py` (smoke: cpus // N per worker, thread env keeps user-set variables,
+`--jobs 0/-1/x` = exit 3, `log.setup_worker` appends to the same file with the same run id and
+redaction registry and never rotates), `tests/test_shot_list_media.py` parallel tests (smoke:
+`--all-shots --jobs 2` gives byte-identical reports and the same BATCH lines as the sequential
+run, a shot with a missing render is a config error for that shot only; one log file, one run
+id, two worker pids, no rotated file). Workers are spawned: they need `PYTHONPATH=src` (inherited
+from the test environment) to import cmr.
+
+## Analysis speed-ups (frame store, concurrent checks, box shrink) - tests
+`tests/unit/test_analysis_cache.py` (smoke: `_box_sum` == np.add.reduceat bit for bit for cell
+sizes 1..300 incl. non-uniform cells, 1-4 channels, NaN/Inf/-0 (NaNs compared as equal: only
+their sign may differ); `_shrink` == `_shrink_reduceat` incl. width None/native; FrameStore
+decodes a frame once for 4 concurrent readers and hands out copies; LRU budget eviction; a
+failing load is not stored, a failing read-ahead is silent; ExrFrames reads through the store
+(streams forward/backward and jumps, two widths, a channel subset) equal direct reads and full
+size is never stored), `tests/test_analysis_media.py::test_concurrent_analysis_checks_keep_
+profile_order_and_errors` (smoke: five test checks with delays, one raising: findings in profile
+order, the raising one is its own ERROR, a shared `concurrency_group` runs in one thread, and
+`CMR_ANALYSIS_WORKERS=1` gives the same report).
+Perf set (measurements, never in CI): `python tests/perf/make_perf_set.py OUTDIR --farm CLIP
+--city CLIP [--width 4096] [--frames 151]` (cleared stock clips, see CLAUDE.local.md; streams
+frame by frame, ~13 GB at 4K x 151): render with slate + 2 plates + 1 matte (offset +1) + JPG
+offline (offset +8), laid out like a comp shot; write a job.yaml with `input:` and `inputs:`
+pointing at it (see the perf branch notes in src/cmr/CLAUDE.md).
