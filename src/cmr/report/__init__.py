@@ -70,7 +70,7 @@ def build_report(files: list[dict], profile_name: str, profile_shas: list[str], 
                  max_findings: int = 0, check_limits: dict | None = None,
                  job: dict | None = None, mode: str | None = None,
                  quality: str = "profile", job_id: str | None = None,
-                 input_sel: dict | None = None, job_inputs=None) -> dict:
+                 input_sel: dict | None = None, job_inputs=None, shot: str | None = None) -> dict:
     """`max_findings` (0 = unlimited, the default for library callers) and `check_limits`
     {check_id: N} shape the listed findings (cap_findings); worst, exit code and counts
     always come from ALL findings. `job_inputs`: inputs.JobInputs of the job (D38, 1.6:
@@ -80,7 +80,8 @@ def build_report(files: list[dict], profile_name: str, profile_shas: list[str], 
     ("profile" = not given), recorded in the summary (1.3). `job_id`: job.yaml `job.id` (D31,
     summary 1.4; None without one). `input_sel`: config.pick_input() result when job.yaml
     `input:` picked the file (1.5: top-level `input`); its notices (WARN each) raise the run's
-    worst severity and exit code but not the file verdict."""
+    worst severity and exit code but not the file verdict. `shot`: the shot of a job file's
+    shot list (summary.shot, only when given; additive within 1.6)."""
     verdicts = [file_verdict([Severity[f["worst"]]]) for f in files]
     notices = (input_sel or {}).get("notices") or []
     worst = max(verdicts + [Severity[n["severity"]] for n in notices], default=Severity.PASS)
@@ -121,6 +122,8 @@ def build_report(files: list[dict], profile_name: str, profile_shas: list[str], 
                     "waived_by_category": sum(w["count"] for f in out_files
                                               for w in f["waived_by_category"])},
     }
+    if shot is not None:
+        report["summary"]["shot"] = shot
     if input_sel is not None:
         report["input"] = {k: input_sel[k] for k in ("folder", "pattern", "pick", "picked",
                                                      "version", "conforming", "notices")}

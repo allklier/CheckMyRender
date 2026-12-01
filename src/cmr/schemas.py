@@ -77,6 +77,9 @@ JOB_SCHEMA = {
         "profile": {"type": "string", "minLength": 1},
         "waivers": {"type": "string", "minLength": 1},
         "output": {"type": "string", "minLength": 1},
+        # shot list (CSV, relative to the job file): one row per shot; the job file's strings
+        # may then use {shot} / {shot.COLUMN} (cmr.shots; `cmr check --shot NAME`)
+        "shots": {"type": "string", "minLength": 1},
         # which file `cmr check` (no FILE arguments) checks: the highest `version` group of the
         # spec's job.filename_regex among the files in `folder` matching `pattern` (a glob of
         # names, not recursive; dot-files ignored). FILE arguments on the command line win.
@@ -286,6 +289,8 @@ REPORT_SCHEMA = {
                                  "job_id", "notices"],
                     "properties": {
                         "job_id": {"type": ["string", "null"]},
+                        # shot list (job.yaml `shots:`): the shot checked; only then present
+                        "shot": {"type": "string"},
                         "notices": {"type": "integer", "minimum": 0},
                         "mode": {"enum": ["foreground", "background", None]},
                         "quality": {"enum": QUALITIES + ["profile"]},

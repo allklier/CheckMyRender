@@ -124,11 +124,56 @@ def resolve_paths(data: dict, base: Path) -> dict:
     return data
 
 
-def load_job(path: Path) -> tuple[dict, str]:
-    """Job file (D27): job constants, deliverables CSV settings, slate template + expectations."""
+def load_job(path: Path, shot: str | None = None) -> tuple[dict, str]:
+    """Job file (D27): job constants, deliverables CSV settings, slate template + expectations.
+    With a shot list (`shots:`) the shot's row is applied (`load_job_full`)."""
+    job, sha, _ = load_job_full(path, shot)
+    return job, sha
+
+
+def shots_path(data: dict, path: Path) -> Path | None:
+    """The shot list named by a job file's `shots:` (relative to the job file), or None."""
+    v = data.get("shots")
+    return (Path(path).resolve().parent / Path(v).expanduser()).resolve() if v else None
+
+
+def job_shots(path: Path) -> tuple[Path, list, dict] | None:
+    """(shot list path, [shots.Shot], the job file's data as written) of a job file with
+    `shots:`, else None. Validates the job file and the whole shot list (ConfigError)."""
+    from . import shots as S
+    data, _ = _load_yaml(path)
+    _validate(data, JOB_SCHEMA, f"job file {path}")
+    csvp = shots_path(data, path)
+    return (csvp, S.load(csvp), data) if csvp else None
+
+
+def load_job_full(path: Path, shot: str | None = None) -> tuple[dict, str, object]:
+    """(job dict, sha256, shots.Shot or None). A job file with `shots:` needs the shot name
+    (else shots.ShotRequired): `{shot}` / `{shot.COLUMN}` are substituted in every string and
+    the row's cells applied (shots.apply), then the result is validated again. A job file
+    without `shots:` must not use placeholders and takes no shot."""
+    from . import shots as S
     job, sha = _load_yaml(path)
     _validate(job, JOB_SCHEMA, f"job file {path}")
-    return resolve_paths(job, Path(path).resolve().parent), sha
+    csvp = shots_path(job, path)
+    row = None
+    if csvp is None:
+        if shot is not None:
+            raise ConfigError(f"--shot {shot}: the job file {path} has no shot list (`shots:`)")
+        toks = S.tokens_in(job)
+        if toks:
+            raise ConfigError(f"job file {path} uses {sorted(set(toks))} but has no shot list: "
+                              "add `shots: shots.csv` (one row per shot)")
+    else:
+        lst = S.load(csvp)
+        if shot is None:
+            raise S.ShotRequired(
+                f"the job file {path} has a shot list ({csvp}, {len(lst)} shot(s)): give "
+                "--shot NAME, --shots A,B or --all-shots (`cmr shots list` shows them)")
+        row = S.find(lst, shot, csvp)
+        job = S.apply(S.substitute({k: v for k, v in job.items() if k != "shots"}, row), row)
+        _validate(job, JOB_SCHEMA, f"job file {path} for {row.where}")
+    return resolve_paths(job, Path(path).resolve().parent), sha, row
 
 
 def find_job(job: str | None = None, job_dir: str | None = None, no_job: bool = False,
@@ -147,17 +192,21 @@ def find_job(job: str | None = None, job_dir: str | None = None, no_job: bool = 
     return p
 
 
-def job_settings(path: Path) -> dict:
+def job_settings(path: Path, shot: str | None = None) -> dict:
     """What a job file says about the run (D31): {path (as given), dir, id, spec, profile,
     waivers, waivers_named, output, input ({folder, pattern, pick} or None), inputs (D38:
-    job_inputs() or None)}. Other paths are absolute (relative ones resolve from the job file's
-    folder). `profile` stays a stock profile name unless it looks like a path (has `/` or ends
-    in .yaml/.yml). `waivers` defaults to waivers.yaml next to the job file (it may not exist
-    yet: no waivers); `waivers_named` says whether the job file set it."""
-    data, _ = load_job(path)
+    job_inputs() or None), shot (shot list: {name, row, csv, skip, frames} or None)}. Other
+    paths are absolute (relative ones resolve from the job file's folder). `profile` stays a
+    stock profile name unless it looks like a path (has `/` or ends in .yaml/.yml). `waivers`
+    defaults to waivers.yaml next to the job file (it may not exist yet: no waivers);
+    `waivers_named` says whether the job file set it. With a shot list `shot` is required and
+    every path is the shot's (`{shot}` substituted, cmr.shots)."""
+    data, _, row = load_job_full(path, shot)
     base = Path(path).resolve().parent
     out = {"path": str(path), "dir": str(base),
-           "id": (data.get("job") or {}).get("id")}
+           "id": (data.get("job") or {}).get("id"),
+           "shot": None if row is None else {"name": row.name, "row": row.row, "csv": row.csv,
+                                             "skip": row.skip, "frames": row.frames}}
     for k in _RUN_KEYS:   # `~` allowed; an absolute path stays as it is
         out[k] = str((base / Path(data[k]).expanduser()).resolve()) if data.get(k) else None
     prof = data.get("profile")
@@ -170,7 +219,12 @@ def job_settings(path: Path) -> dict:
         "pattern": inp.get("pattern", "*"), "pick": inp.get("pick", "latest")}
     if inp and inp.get("kind"):     # version folders (D31 addendum): `kind: sequence`
         out["input"]["kind"] = inp["kind"]
-    out["inputs"] = job_inputs(data.get("inputs"), base)
+    try:
+        out["inputs"] = job_inputs(data.get("inputs"), base)
+    except ConfigError as e:
+        if row is None:
+            raise
+        raise ConfigError(f"{row.where}: {e}") from None
     out["waivers_named"] = out["waivers"] is not None
     if out["waivers"] is None:
         out["waivers"] = str(base / JOB_WAIVERS)
@@ -279,16 +333,21 @@ def merge_job(spec: dict, job: dict) -> dict:
     return out
 
 
-def build_spec(spec_path, job_path=None, deliverables_csv=None, row=None) -> tuple[dict, dict]:
+def build_spec(spec_path, job_path=None, deliverables_csv=None, row=None,
+               shot: str | None = None) -> tuple[dict, dict]:
     """The one merged spec: spec sheet + job file (D27) + run-time `--deliverables`/`--row`.
     `${spec.*}` refs inside the job sections are resolved here (load time, D4); `{ns.*}`
-    tokens stay for run time. Returns (spec, inputs {spec: {path, sha256}, job: {...}})."""
+    tokens stay for run time. `shot`: the shot of a job file with a shot list (its `frames`
+    -> timing.program_duration_frames, apply_shot_frames). Returns (spec, inputs {spec:
+    {path, sha256}, job: {...}})."""
     spec, sha = load_spec(Path(spec_path))
     inputs = {"spec": {"path": str(spec_path), "sha256": sha}}
     if job_path:
-        job, jsha = load_job(Path(job_path))
+        job, jsha, srow = load_job_full(Path(job_path), shot)
         spec = merge_job(spec, job)
         inputs["job"] = {"path": str(job_path), "sha256": jsha}
+        if srow is not None:
+            apply_shot_frames(spec, srow)
     if deliverables_csv:
         spec.setdefault("deliverables", {})["csv"] = str(Path(deliverables_csv).resolve())
     if row is not None:
@@ -302,6 +361,25 @@ def build_spec(spec_path, job_path=None, deliverables_csv=None, row=None) -> tup
                 raise
     filename_regex(spec.get("job") or {})   # invalid regex / conflicting name keys: exit 3
     return spec, inputs
+
+
+def apply_shot_frames(spec: dict, shot) -> None:
+    """Shot list `frames` -> spec timing.program_duration_frames (the expected picture frame
+    count is required on every shot: it catches aborted renders). A blank cell is an error
+    unless the spec sets the count; the spec and the shot list must not disagree (a value is
+    never typed twice, as for spec vs job file)."""
+    t = spec.setdefault("timing", {})
+    have = t.get("program_duration_frames")
+    if shot.frames is None:
+        if have is None:
+            raise ConfigError(f"{shot.where}: `frames` is empty: the expected picture frame count "
+                              "(without the slate) is required; fill it in the shot list")
+        return
+    if have is not None and have != shot.frames:
+        raise ConfigError(f"timing.program_duration_frames is set in both the spec ({have}) and "
+                          f"the shot list (frames {shot.frames}, {shot.where}): with a shot "
+                          "list leave it out of the spec")
+    t["program_duration_frames"] = shot.frames
 
 
 def filename_regex(job: dict) -> re.Pattern | None:
