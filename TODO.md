@@ -33,3 +33,4 @@ what exists. Decision numbers (Dn) are in CLAUDE.md. Priority: P1 soon, P2 next,
 - P3 Watermarks (accidental), lip-sync ML, phase/polarity, DC offset, field order/cadence, pillarbox allowance, dual-track detection, checksum sidecar, act-break black.
 - P3 Image sequences (D5), batch/watch-folder, stems and 8-channel layouts, slate vs reference sheet extensions.
 - Deferred/out: PSE/flash.
+- P3 (parked, 2026-12-01) premultiply model test for split screens: with the element's matte and both plates, fit the render at the matte edge as `E02*a + E01*(1-a)` vs the doubled premultiply `E02*a^2 + E01*(1-a)`; valid only when the element is not regraded, refocused or repositioned. Not built: the error is rare in Flame comps (user); see CLAUDE.md D37 addendum.

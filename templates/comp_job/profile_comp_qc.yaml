@@ -46,10 +46,14 @@ checks:
   # by default until real ML mattes have been measured; raise it with
   #   inputs.matte_stability: {severity: warn, kind_severity: {soft: warn}}
   inputs.matte_stability: {severity: warn}
-  comp.dark_fringe: {severity: warn}
-  comp.bright_fringe: {severity: warn}
-  comp.spill: {severity: warn}
-  comp.matte_chatter: {severity: warn}
-  comp.matte_holes: {severity: warn}
-  comp.edge_sharpness: {severity: warn}
-  comp.grain_mismatch: {severity: warn}
+  # Comp edge detectors (D37): OFF (user decision 2026-12-01). On the first real job a known
+  # doubled premultiply scored only ~1.6x the accepted version at the same edge and ranked
+  # below shared noise; without the matte of that element they see nothing. Turn one on for
+  # a job only as a low-confidence hint: {enabled: true, severity: info}.
+  comp.dark_fringe: {enabled: false, severity: warn}
+  comp.bright_fringe: {enabled: false, severity: warn}
+  comp.spill: {enabled: false, severity: warn}
+  comp.matte_chatter: {enabled: false, severity: warn}
+  comp.matte_holes: {enabled: false, severity: warn}
+  comp.edge_sharpness: {enabled: false, severity: warn}
+  comp.grain_mismatch: {enabled: false, severity: warn}

@@ -193,7 +193,8 @@ def test_comp_job_template_set_end_to_end(media, tmp_path):
     assert not problems(fs), [(f["check_id"], f["message"]) for f in problems(fs)]
     ran = {f["check_id"] for f in fs}
     assert {"slate.present", "slate.content", "offline.colour", "inputs.matte_offset",
-            "comp.dark_fringe", "sequence.frames", "filename", "offline.matte", "offline.content",
+            "sequence.frames", "filename", "offline.matte", "offline.content",
             "source.colour", "inputs.source_offset"} <= ran
+    assert not {c for c in ran if c.startswith("comp.")}, ran   # comp.* off (user 2026-12-01)
     sev = {f["check_id"]: f["severity"] for f in fs}
     assert sev["timing.frame_count"] == "PASS"                   # 12 from the shot list row
