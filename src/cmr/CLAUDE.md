@@ -287,9 +287,18 @@ field on the 4K perf set, fast and high, against the pre-change code 558258b).
 - Measured (16-CPU dev box, cpu-mode fast: OMP/MKL 12 threads; `tests/perf/make_perf_set.py`
   4096x2304 half EXR, 151 frames + slate, offline 135 JPG, 1 matte, 2 plates; page-cached local
   disk, so I/O latency of a network mount is NOT in these numbers): fast 128 -> 40 s, high
-  258 -> 138 s; per check and the remaining critical path (inputs.matte_stability: its own
-  flow/flicker compute, ~28 s fast / ~130 s high, single-threaded) in the root report of the
-  perf branch. Memory: peak RSS unchanged (~4.8 GB, the ffmpeg main pass child).
+  258 -> 138 s. Per check in seconds, old / new sequential (CMR_ANALYSIS_WORKERS=1) / new
+  concurrent (concurrent per-check times include CPU contention):
+  fast: offline.colour 61 / 12 / 15, inputs.matte_stability 45 / 26 / 37, source_offset
+  10 / 1.8 / 4.2, matte_offset 3.6 / 0.7 / 1.7, source.colour 3.3 / 1.2 / 4.5, nonfinite
+  2.5 / 2.5 / 5.8; whole file 128 / 47 / 41. high: offline.colour 67 / 15 / 25,
+  matte_stability 139 / 120 / 134, source_offset 23 / 5.3 / 11, matte_offset 6.9 / 1.4 / 4.8,
+  source.colour 8.3 / 3.0 / 14, nonfinite 12 / 12 / 24; whole file 260 / 160 / 138 (main pass
+  2.8-3.2 s in all). The critical path is now inputs.matte_stability's OWN compute (DIS
+  optical flow, Gaussian blurs, numpy reductions in comp/flicker.py; 28 s of CPU in fast,
+  single-threaded): parallelising its per-run analysis is the next lever (not done: outside
+  this round). Memory: Python peak RSS ~1.6-2.1 GB (store <= 1 GiB), ffmpeg main-pass child
+  peak ~4.6 GB, unchanged.
 
 ## Job `inputs:` (D38; report schema 1.6) - `inputs.py`, `config.job_inputs`
 - `inputs: {edit: PATH, offline: {file, edit, colour}, mattes: [{folder, pattern, channel}]}`
@@ -493,6 +502,18 @@ field on the 4K perf set, fast and high, against the pre-change code 558258b).
   folder per shot, so no clash). Tests: `tests/unit/test_batch.py`, the two `parallel` tests in
   `tests/test_shot_list_media.py` (identical reports and BATCH lines vs sequential, config error
   per shot, one log file / one run id / two worker pids, no rotated file).
+- Measured (16-CPU dev box, 4 shots of the 4K perf set, `--mode background --quality fast`,
+  page-cached local disk): --jobs 1 151 s (316 % CPU), 2 106 s (612 %), 4 98 s (1080 %, 4
+  CPUs per worker; each shot 97 s instead of 37-40 s alone: CPU-bound). One shot in
+  background takes as long as in foreground (38 vs 40 s): the critical path is single-threaded.
+  Per shot ~120 CPU-seconds (fast), ~3 busy cores on average; memory per worker: Python
+  ~1.6-2.1 GB + the ffmpeg main pass ~4.6 GB at its start (all workers start their pass
+  together). Reports of every shot identical for N = 1, 2, 4, and equal to a foreground run
+  apart from `summary.mode`.
+- Suggested N on a 64-core workstation in background mode (EXTRAPOLATED from the 16-CPU
+  numbers, verify there): about cpus // 8 = 8 (~3 busy cores each = ~25 of 64 cores, leaving
+  the machine usable), but no more than free RAM / 8 GB (pass + Python per worker); 4 when
+  RAM is tight. Network mounts add read latency that more workers hide (not measured here).
 
 ## Job `input:` + spec `job.filename_regex` (report schema 1.5; 2026-10-27)
 - Job file `input: {folder (required), pattern (default "*"), pick (only `latest`)}`
