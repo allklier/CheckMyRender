@@ -28,7 +28,7 @@ def clip_frames(name, n=24, width=640, start=48, pan=0):
     return out
 
 
-def grade(ref, t, n, strong=True):
+def grade(ref, t, n, strong=True, soft=False):
     """Base grade, gain animates slowly (+8 % over the clip). strong: S-curve contrast,
     saturation +80 %, hue rotation 20 deg, a constant soft window (+15 % warm) and a constant
     luma-key secondary (highlights cooler, shadows lifted): stays the same every frame."""
@@ -49,6 +49,12 @@ def grade(ref, t, n, strong=True):
     win = blob(h, w, 0.3, 0.6, 0.15)[..., None]                       # constant window
     x = x * (1 + win * np.array([0.15, 0.05, -0.08], np.float32))
     key = np.clip((y - 0.6) / 0.2, 0, 1)                             # constant luma secondary
+    if soft:                    # the key's matte softened in space (blur 4 px): not per pixel
+        import cv2
+        key = cv2.GaussianBlur(key, (0, 0), 4)[..., None]
+        hk = np.clip((x @ np.array([0.0, -0.5, 1.0], np.float32)) * 4, 0, 1)   # a hue key
+        x = x * (1 + cv2.GaussianBlur(hk.astype(np.float32), (0, 0), 4)[..., None] *
+                 np.array([0.12, -0.04, -0.1], np.float32))
     x = x * (1 + key * np.array([-0.06, 0, 0.08], np.float32)) + 0.03 * (1 - y)
     return np.clip(x * g, 0, 1).astype(np.float32)
 
@@ -64,7 +70,43 @@ def luma_key(fr, lo=0.35, hi=0.55):
     return np.clip((y - lo) / (hi - lo), 0, 1).astype(np.float32)
 
 
-def make(ref, kind="clean", amp=0.04, run=1, at=10, light_ref=False, period=6, strong=True):
+def add_mover(ref, speeds=None, seed=3):
+    """Blur control (v3): a textured disc crossing the frame FAST with an accelerating, then
+    decelerating speed (a hair flip / fast hand), motion-blurred by averaging 8 sub-frame
+    positions. -> new reference [n, h, w, 3]. Grade it with make(..., soft=True): a spatially
+    softened key (grade(..., soft=True)), so the render is not a per-pixel function of the
+    reference around the blurred mover (the real-file false-positive mechanism)."""
+    import cv2
+    n, h, w = ref.shape[:3]
+    rng = np.random.default_rng(seed)
+    r = int(0.09 * w)
+    tex = cv2.GaussianBlur(rng.random((2 * r, 2 * r, 3)).astype(np.float32), (0, 0), 2)
+    tex = 0.25 + 0.6 * (tex - tex.min()) / (tex.max() - tex.min())
+    tex[..., 0] *= 1.2
+    yy, xx = np.mgrid[0:2 * r, 0:2 * r]
+    disc = ((yy - r) ** 2 + (xx - r) ** 2 <= r * r).astype(np.float32)
+    if speeds is None:      # px/frame at 640 px: 6 .. 40 .. 6 (up to 6 % of the width)
+        speeds = 6 + 34 * np.sin(np.pi * np.arange(n) / (n - 1))
+    pos = np.concatenate([[0.0], np.cumsum(speeds)[:-1]]) + 0.1 * w
+    pos = pos % (w - 2 * r)
+    out = ref.copy()
+    cy = int(0.45 * h) - r
+    for i in range(n):
+        acc = np.zeros((h, w, 3), np.float32)
+        a = np.zeros((h, w, 1), np.float32)
+        for s in np.linspace(-0.5, 0.5, 8):
+            x = int(round(pos[i] + s * speeds[i]))
+            x = min(max(x, 0), w - 2 * r)
+            acc[cy:cy + 2 * r, x:x + 2 * r] += tex * disc[..., None]
+            a[cy:cy + 2 * r, x:x + 2 * r, 0] += disc
+        a /= 8
+        acc /= 8
+        out[i] = acc + ref[i] * (1 - a)
+    return out.astype(np.float32)
+
+
+def make(ref, kind="clean", amp=0.04, run=1, at=10, light_ref=False, period=6, strong=True,
+         soft=False):
     """-> (render, reference, truth {frame: mask or None})"""
     n, h, w = ref.shape[:3]
     ref = ref.copy()
@@ -73,7 +115,7 @@ def make(ref, kind="clean", amp=0.04, run=1, at=10, light_ref=False, period=6, s
         m = blob(h, w, 0.25, 0.3, 0.08)
         for i in range(n):
             ref[i] = np.clip(ref[i] * (1 + 0.25 * m[..., None] * ((i * 7) % 3 == 0)), 0, 1)
-    ren = np.stack([grade(ref[i], i, n, strong) for i in range(n)])
+    ren = np.stack([grade(ref[i], i, n, strong, soft) for i in range(n)])
     M = blob(h, w, 0.65, 0.45, 0.07)
     for i in range(n):
         f = 0.0

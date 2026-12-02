@@ -1,4 +1,5 @@
-"""grade.flicker array code (v2): does the grade (render as a function of the edit reference)
+"""grade.flicker array code (v3 = v2 + guards: render dark gate, flow-shear mask, per-shot noise
+floor): does the grade (render as a function of the edit reference)
 of a tile change for 1..max_run frames against BOTH anchor frames? numpy + OpenCV; independent
 of the check plumbing so the surrogate validation (tests/grade) runs the same functions.
 Detail: CLAUDE.md in this folder.
@@ -34,6 +35,8 @@ LUMA = np.array([0.2126, 0.7152, 0.0722], np.float32)
 class GradeCfg:
     tile: int = 32               # working pixels
     lo: float = 0.03             # reference luma below = too dark to judge (display code values)
+    lo_render: float = 0.05      # v3: render luma below = crushed shadow, not judged (a key
+                                 # moving there changes a ratio a lot but is not visible)
     hi: float = 0.97             # any channel at/above = clipped (render or reference)
     match: float = 0.015         # warped anchor reference vs m's reference, max channel abs
     max_motion: float = 0.03     # flow longer than this x width per frame of distance = not used
@@ -44,13 +47,18 @@ class GradeCfg:
     thresholds: dict = field(default_factory=lambda: {"local": 0.02, "global": 0.015})
     flow_preset: int = 1         # cv2.DISOPTICAL_FLOW_PRESET_FAST (comp.core uses 2 = MEDIUM)
     min_tiles: int = 1
+    # v3 guards (motion blur / non-rigid motion, per-shot noise floor)
+    max_shear: float = 0.5       # |flow gradient| (px per px, per frame of distance) above = not used
+    shear_grow: int = 3          # working px the shear exclusion is grown by (blur extent)
+    noise_k: float = 6.0         # local threshold >= noise_k x robust spread of the shot's residuals
 
 
 def usable(rgb_ref, rgb_ren, cfg: GradeCfg):
     def mx(a):
         return np.maximum(np.maximum(a[..., 0], a[..., 1]), a[..., 2])
     y = 0.2126 * rgb_ref[..., 0] + 0.7152 * rgb_ref[..., 1] + 0.0722 * rgb_ref[..., 2]
-    return (y >= cfg.lo) & (mx(rgb_ref) < cfg.hi) & (mx(rgb_ren) < cfg.hi)
+    yr = 0.2126 * rgb_ren[..., 0] + 0.7152 * rgb_ren[..., 1] + 0.0722 * rgb_ren[..., 2]
+    return (y >= cfg.lo) & (yr >= cfg.lo_render) & (mx(rgb_ref) < cfg.hi) & (mx(rgb_ren) < cfg.hi)
 
 
 def flow(ref_from, ref_to, cfg: GradeCfg):
@@ -60,6 +68,22 @@ def flow(ref_from, ref_to, cfg: GradeCfg):
     a = (np.clip(ref_from @ LUMA, 0, 1) * 255).astype(np.uint8)
     b = (np.clip(ref_to @ LUMA, 0, 1) * 255).astype(np.uint8)
     return cv2.DISOpticalFlow_create(cfg.flow_preset).calc(a, b, None)
+
+
+def shear(f, d, cfg: GradeCfg):
+    """v3 motion-blur guard: pixels near non-rigid motion (motion boundaries, hair, a fast hand
+    against the background). The flow's spatial gradient (sum of |d flow / d x|, |d flow / d y|
+    per frame of distance) above `max_shear`, grown by `shear_grow` px: motion blur mixes
+    colours there non-locally, so a per-tile grade curve does not hold. A uniform pan has no
+    gradient and stays judged."""
+    import cv2
+    g = sum(np.abs(np.diff(f[..., c], axis=ax, append=f[..., c].take([-1], axis=ax)))
+            for c in (0, 1) for ax in (0, 1)) / max(d, 1)
+    m = (g > cfg.max_shear).astype(np.uint8)
+    if cfg.shear_grow and m.any():
+        k = 2 * cfg.shear_grow + 1
+        m = cv2.dilate(m, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k, k)))
+    return m.astype(bool)
 
 
 def _tiles(x, t, ty, tx):
@@ -91,7 +115,7 @@ def residual(ren_m, ref_m, ren_a, ref_a, d, cfg: GradeCfg):
     Em, Rm = ref_m[:H, :W], ren_m[:H, :W]
     ok = (usable(Em, Rm, cfg) & usable(wE, wR, cfg) & _inside(f) &
           (np.hypot(f[..., 0], f[..., 1]) <= cfg.max_motion * W * d) &
-          (np.abs(wE - Em) <= cfg.match).all(-1))
+          (np.abs(wE - Em) <= cfg.match).all(-1) & ~shear(f, d, cfg))
     Ea, Ra, wa = _tiles(wE, t, ty, tx), _tiles(wR, t, ty, tx), _tiles(ok, t, ty, tx)
     # tested pixels: m's pixels whose content the anchor shows too (the warped reference matches)
     Et, Rt, wt = _tiles(Em, t, ty, tx), _tiles(Rm, t, ty, tx), _tiles(ok, t, ty, tx)
@@ -140,12 +164,30 @@ def segment_residuals(frames, read, cfg: GradeCfg):
     return res
 
 
+def local_threshold(frames, res, cfg: GradeCfg):
+    """v3 per-shot noise floor: max(thresholds.local, noise_k x 1.4826 x MAD) of the residuals
+    against the previous frame (all tiles, channels, frames of the segment; per-frame median
+    removed so a slow grade animation or a global jump does not count as noise)."""
+    thr = cfg.thresholds["local"]
+    v = []
+    for i in range(1, len(frames)):
+        r = res.get((frames[i], frames[i - 1]))
+        if r is not None and np.isfinite(r).any():
+            x = r[np.isfinite(r)]
+            v.append(x - np.median(x))
+    if not v or not cfg.noise_k:
+        return thr
+    v = np.concatenate(v)
+    return float(max(thr, cfg.noise_k * 1.4826 * np.median(np.abs(v - np.median(v)))))
+
+
 def analyse_segment(frames, res, cfg: GradeCfg):
     """-> {"local": [(frame, run [ty,tx], excess [ty,tx] signed, channel [ty,tx])],
           "global": [(frame, run, excess, channel)], "series": {frame: median residual vs
           the previous frame [3]}}"""
     N = len(frames)
-    thr_l, thr_g = cfg.thresholds["local"], cfg.thresholds["global"]
+    thr_g = cfg.thresholds["global"]
+    thr_l = local_threshold(frames, res, cfg)
     med = {key: np.nanmedian(v.reshape(-1, 3), 0) if np.isfinite(v).any() else np.zeros(3)
            for key, v in res.items()}
     best, gbest = {}, {}
@@ -183,11 +225,11 @@ def analyse_segment(frames, res, cfg: GradeCfg):
                 take = np.abs(e) > np.abs(prev[1])
                 best[n] = (np.where(take, k, prev[0]), np.where(take, e, prev[1]),
                            np.where(take, ch, prev[2]))
-    loc = [(frames[n], k, e, ch) for n, (k, e, ch) in sorted(best.items())
-           if np.any(np.abs(e) >= thr_l)]
+    loc = [(frames[n], k, np.where(np.abs(e) >= thr_l, e, 0.0), ch)
+           for n, (k, e, ch) in sorted(best.items()) if np.any(np.abs(e) >= thr_l)]
     series = {frames[i]: [round(float(x), 5) for x in med[(frames[i], frames[i - 1])]]
               for i in range(1, N)}
-    return {"local": loc, "global": [(frames[n], k, v, c) for n, (k, v, c) in sorted(gbest.items())],
+    return {"local": loc, "threshold": thr_l, "global": [(frames[n], k, v, c) for n, (k, v, c) in sorted(gbest.items())],
             "series": series}
 
 
