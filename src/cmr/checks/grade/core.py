@@ -100,9 +100,10 @@ def _features(E, t):
     return np.concatenate([np.ones((T, P, 1), np.float32), E, E * E, pos], -1)
 
 
-def residual(ren_m, ref_m, ren_a, ref_a, d, cfg: GradeCfg):
+def residual(ren_m, ref_m, ren_a, ref_a, d, cfg: GradeCfg, aux=None):
     """Residual of frame m against the grade curve fitted on anchor a (d = |a - m| frames):
-    [ty, tx, 3] ln ratio (NaN = not judged)."""
+    [ty, tx, 3] ln ratio (NaN = not judged). `aux` (dict, optional) receives "motion": per-tile
+    mean reference flow length as a share of the width per frame of distance (ranking)."""
     from ..comp.core import warp
     from ..comp.flicker import _inside
     t = cfg.tile
@@ -110,6 +111,9 @@ def residual(ren_m, ref_m, ren_a, ref_a, d, cfg: GradeCfg):
     ty, tx = h // t, w // t
     H, W = ty * t, tx * t
     f = flow(ref_m[:H, :W], ref_a[:H, :W], cfg)
+    if aux is not None:
+        aux["motion"] = _tiles(np.hypot(f[..., 0], f[..., 1]) / (W * d), t, ty, tx) \
+            .mean(1).reshape(ty, tx)
     wE = warp(np.ascontiguousarray(ref_a[:H, :W]), f)
     wR = warp(np.ascontiguousarray(ren_a[:H, :W]), f)
     Em, Rm = ref_m[:H, :W], ren_m[:H, :W]
@@ -139,15 +143,87 @@ def residual(ren_m, ref_m, ren_a, ref_a, d, cfg: GradeCfg):
     return r.reshape(ty, tx, 3).astype(np.float32)
 
 
+def reference_stats(ref_m, ref_p, motion, cfg: GradeCfg):
+    """Ranking features per tile of the REFERENCE at frame m (p = the previous frame), [ty, tx, 3]:
+    activity = mean |luma m - luma p| (motion AND lighting change, display code values),
+    motion = mean flow length (share of the width per frame), texture = mean |luma - luma
+    blurred with a 1.5 px Gaussian| (fine detail: hair, foliage)."""
+    import cv2
+    t = cfg.tile
+    h, w = ref_m.shape[:2]
+    ty, tx = h // t, w // t
+    Ym = np.ascontiguousarray(ref_m[:ty * t, :tx * t] @ LUMA)
+    Yp = ref_p[:ty * t, :tx * t] @ LUMA
+    act = _tiles(np.abs(Ym - Yp), t, ty, tx).mean(1).reshape(ty, tx)
+    tex = _tiles(np.abs(Ym - cv2.GaussianBlur(Ym, (0, 0), 1.5)), t, ty, tx).mean(1).reshape(ty, tx)
+    return np.stack([act, motion, tex], -1).astype(np.float32)
+
+
+RANK = {"weights": {"visibility": 0.5, "isolation": 1.0, "texture": 0.5},
+        "activity_scale": 0.02, "motion_scale": 0.005, "texture_scale": 0.01,
+        "crowd": 2.0, "margin_scale": 0.5, "ring": 1}
+
+
+def track_features(frames_hit, run, box_tiles, stats, shot_frames, rp):
+    """Raw ranking features of one finding. frames_hit: frames with a region; run: frames of the
+    last run; box_tiles: (ty0, ty1, tx0, tx1) tile rows/cols (end exclusive) of the finding's box;
+    stats: {frame: [ty, tx, 3]} (reference_stats); shot_frames: frames of the finding's shot.
+    Local values: mean over the box grown by `ring` tiles and the frames first-1 .. last+run;
+    texture over the box itself; shot values: median over the shot's frames of the frame mean."""
+    ty0, ty1, tx0, tx1 = box_tiles
+    g = int(rp["ring"])
+    fr = [f for f in range(min(frames_hit) - 1, max(frames_hit) + run + 1) if f in stats]
+    if not fr:
+        return None
+    sh = [stats[f] for f in shot_frames if f in stats]
+    loc = np.stack([stats[f][max(0, ty0 - g):ty1 + g, max(0, tx0 - g):tx1 + g] for f in fr])
+    box = np.stack([stats[f][ty0:ty1, tx0:tx1] for f in fr])
+    shot = np.median(np.stack([s.reshape(-1, 3).mean(0) for s in sh]), 0)
+    return {"activity_local": float(loc[..., 0].mean()), "motion_local": float(loc[..., 1].mean()),
+            "activity_shot": float(shot[0]), "motion_shot": float(shot[1]),
+            "texture": float(box[..., 2].mean())}
+
+
+def confidence(feat, score_pct, shot_threshold, shot_tracks, rp):
+    """Confidence 0..1 of one finding = weighted geometric mean of three components (each 0..1):
+    visibility = sqrt(vis_local x vis_shot), vis = 1 / (1 + activity/activity_scale +
+      motion/motion_scale): a static area in a calm shot -> 1 (user: a mask error is most visible
+      there; under strong motion or lighting change small variations are hard to see);
+    isolation = sqrt(crowd x margin): crowd = 1 / (1 + (tracks in the shot - 1) / crowd) (a lone
+      finding -> 1, a cluster in a noisy shot -> low); margin = 1 - exp(-(score / shot noise
+      threshold - 1) / margin_scale) (how far it stands above its own shot's residual spread);
+    texture = 1 / (1 + texture / texture_scale) (hair, foliage: fine detail -> low).
+    -> (confidence, components dict)."""
+    def vis(a, m):
+        return 1.0 / (1.0 + a / rp["activity_scale"] + m / rp["motion_scale"])
+    v = float(np.sqrt(vis(feat["activity_local"], feat["motion_local"]) *
+                      vis(feat["activity_shot"], feat["motion_shot"])))
+    crowd = 1.0 / (1.0 + (max(shot_tracks, 1) - 1) / rp["crowd"])
+    ratio = score_pct / (100.0 * shot_threshold)
+    margin = float(1.0 - np.exp(-max(ratio - 1.0, 0.0) / rp["margin_scale"]))
+    iso = float(np.sqrt(crowd * margin))
+    tex = 1.0 / (1.0 + feat["texture"] / rp["texture_scale"])
+    comp = {"visibility": v, "isolation": iso, "texture": tex}
+    w = rp["weights"]
+    sw = sum(w.get(k, 0.0) for k in comp)
+    c = float(np.exp(sum(w.get(k, 0.0) * np.log(max(x, 1e-6)) for k, x in comp.items()) / sw)) \
+        if sw > 0 else 1.0
+    comp.update({"crowd": crowd, "margin": margin, "score_over_threshold": ratio,
+                 "shot_tracks": int(shot_tracks)})
+    return c, {k: (round(x, 4) if isinstance(x, float) else x) for k, x in comp.items()}
+
+
 def _both(rp, rq):
     lo = np.minimum(rp, rq)
     hi = np.maximum(rp, rq)
     return np.nan_to_num(np.where(lo > 0, lo, np.where(hi < 0, hi, 0.0)), nan=0.0)
 
 
-def segment_residuals(frames, read, cfg: GradeCfg):
+def segment_residuals(frames, read, cfg: GradeCfg, stats=None):
     """frames: consecutive render frame indices of one shot; read(i) -> (render, reference)
-    float32 [h, w, 3]. Rolling window of 2 x max_run + 1 frames. -> {(m, a): residual}."""
+    float32 [h, w, 3]. Rolling window of 2 x max_run + 1 frames. -> {(m, a): residual}.
+    `stats` (dict, optional) receives per frame (from the 2nd) the ranking features of the
+    REFERENCE, [ty, tx, 3]: activity, motion, texture (`reference_stats`)."""
     buf, res = {}, {}
     N = len(frames)
     D = cfg.max_run
@@ -158,8 +234,12 @@ def segment_residuals(frames, read, cfg: GradeCfg):
         if 0 <= m < N:
             for a in range(max(0, m - D), min(N, m + D + 1)):
                 if a != m:
+                    aux = {} if stats is not None and a == m - 1 else None
                     res[(frames[m], frames[a])] = residual(buf[m][0], buf[m][1], buf[a][0],
-                                                           buf[a][1], abs(a - m), cfg)
+                                                           buf[a][1], abs(a - m), cfg, aux)
+                    if aux is not None:
+                        stats[frames[m]] = reference_stats(buf[m][1], buf[a][1],
+                                                           aux["motion"], cfg)
             buf.pop(m - D, None)
     return res
 

@@ -135,3 +135,40 @@ def test_v3_crushed_shadow_and_noise_floor():
     noisy = {k: rng.normal(0, 0.01, (4, 4, 3)).astype(np.float32) for k in quiet}
     assert core.local_threshold(fr, quiet, cfg) == cfg.thresholds["local"]
     assert core.local_threshold(fr, noisy, cfg) > 0.04
+
+
+@pytest.mark.smoke
+def test_confidence_ranking_and_params():
+    """Ranking gates: a lone finding in a static, smooth area of a calm shot ranks above the same
+    score in a crowded, moving, textured shot; components stay in 0..1; the profile params
+    (thresholds, guards, min_confidence, rank) are strict and reach the settings."""
+    import numpy as np
+    from jsonschema import ValidationError, validate
+    from cmr.checks.grade import core
+    from cmr.checks.grade.check import GradeFlicker
+    rp = core.RANK
+    calm = {"activity_local": 0.002, "motion_local": 0.0005, "activity_shot": 0.003,
+            "motion_shot": 0.001, "texture": 0.002}
+    busy = {"activity_local": 0.05, "motion_local": 0.01, "activity_shot": 0.04,
+            "motion_shot": 0.008, "texture": 0.03}
+    c1, k1 = core.confidence(calm, 4.7, 0.022, 1, rp)
+    c2, k2 = core.confidence(busy, 4.7, 0.022, 10, rp)
+    assert 0 < c2 < c1 <= 1 and k1["isolation"] > k2["isolation"]
+    assert all(0 <= k1[k] <= 1 for k in ("visibility", "isolation", "texture"))
+    assert core.confidence(calm, 2.2, 0.022, 1, rp)[0] < c1      # at the noise floor: low
+    stats = {f: np.zeros((4, 4, 3), np.float32) for f in range(10)}
+    stats[5][1, 1] = [0.1, 0.02, 0.05]
+    feat = core.track_features([5], 1, (1, 2, 1, 2), stats, list(range(10)), rp)
+    assert feat["texture"] == pytest.approx(0.05 / 3, rel=1e-4)       # frames 4..6, box only
+    schema = GradeFlicker.params_schema
+    validate({"min_confidence": 0.3, "noise_k": 4, "lo_render": 0.04, "max_shear": 0.8,
+              "rank": {"weights": {"texture": 0}, "crowd": 3}}, schema)
+    with pytest.raises(ValidationError):
+        validate({"rank": {"wieghts": {}}}, schema)
+
+    class Ctx:
+        quality = "high"
+        params = {"rank": {"weights": {"texture": 0}}, "noise_k": 4}
+    p = GradeFlicker().settings(Ctx)
+    assert p["rank"]["weights"] == {"visibility": 0.5, "isolation": 1.0, "texture": 0}
+    assert p["noise_k"] == 4 and p["min_confidence"] == 0.0
