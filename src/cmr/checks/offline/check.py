@@ -75,6 +75,8 @@ class OfflineColour(AnalysisCheck):
                                  "analysis_width", "name_ratio", "name_max_de", "named_factor")
                if k in p})
         res = pipeline.run(ctx, frames, st)
+        if "job edit" in (res.get("offline_cuts_from"), res.get("final_cuts_from")):
+            ctx.used_inputs.append("edit")
         res["display_offline"] = off.display
         self._last = res                   # evaluate() builds the summary from it
         cands = []
@@ -258,6 +260,8 @@ class OfflineContent(AnalysisCheck):
                                analysis_width=p.get("analysis_width", 640))
         kw = {k: p[k] for k in ("ncc_min", "edge_top") if k in p}
         res = pipeline.run_content(ctx, frames, st, **kw)
+        if "job edit" in (res.get("offline_cuts_from"), res.get("final_cuts_from")):
+            ctx.used_inputs.append("edit")
         self._last = res
         out = []
         for r in res["shots"]:
