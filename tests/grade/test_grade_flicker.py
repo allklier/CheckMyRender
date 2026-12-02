@@ -111,3 +111,27 @@ def test_cmr_check_end_to_end(tmp_path):
     f = hits[0]
     assert f["frame_start"] == 5 and f["severity"] == "WARN"
     assert f["evidence"][0]["raster"] == [W, H]
+
+
+@pytest.mark.smoke
+def test_v3_crushed_shadow_and_noise_floor():
+    """v3 gates: a render-only change in a crushed shadow (render luma ~0.01-0.03, invisible,
+    the real-file false positive) is not judged; the per-shot noise floor raises the local
+    threshold on noisy residuals and leaves it at thresholds.local on clean ones."""
+    import numpy as np
+    from cmr.checks.grade import core
+    ref = reference()
+    ren = graded(ref)
+    m = blob()[..., 0] > 0.2
+    ren[:, m] = 0.012                       # crushed to near black in the render
+    bump = ren.copy()
+    bump[5][m] = 0.024                      # a large ratio (+100 %), +0.012 code value
+    regs, glob = detect(bump, ref)
+    assert not regs and not glob
+    cfg = core.GradeCfg()
+    fr = list(range(6))
+    rng = np.random.default_rng(0)
+    quiet = {(i, i - 1): np.zeros((4, 4, 3), np.float32) for i in fr[1:]}
+    noisy = {k: rng.normal(0, 0.01, (4, 4, 3)).astype(np.float32) for k in quiet}
+    assert core.local_threshold(fr, quiet, cfg) == cfg.thresholds["local"]
+    assert core.local_threshold(fr, noisy, cfg) > 0.04

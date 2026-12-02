@@ -1,4 +1,4 @@
-# grade.flicker (v2 prototype, 2026-12-02)
+# grade.flicker (v3 prototype, 2026-12-02)
 
 Localised grade flicker that the render has and the edit reference does not: a grading key or
 window that jumps for 1..3 frames. Code: `core.py` (arrays, numpy + OpenCV), `check.py`
@@ -40,10 +40,71 @@ sweep `validate.py` on cleared stock clips, `CMR_COMP_STOCK`).
    run_frames, channel, tiles, gain_change_pct. `grade.*` = picture check for waivers.
 
 Params: `thresholds {local 0.02, global 0.015}`, `budget` 10, `width`, `tile`, `max_run` 3,
-`match` 0.015, `max_motion` 0.03, `use_cuts` true. Not in any stock profile or template.
+`match` 0.015, `max_motion` 0.03, `use_cuts` true. Not in any stock profile or template. v3 knobs (`lo_render` 0.05,
+`max_shear` 0.5, `shear_grow` 3, `noise_k` 6) are `GradeCfg` constants, not profile params.
 Cost: ~0.14 s per frame single-threaded at 640 px (6 flows + 6 batched fits per frame).
 
-## Validation v2 (surrogate, array level, `tests/grade/validate.py`, 2026-12-02)
+## v3 guards (2026-12-02, on top of the v2 method)
+Diagnosis on the real file first: the v2 top finding at frames 747-748 was NOT the hair: its tile
+sat at the left frame edge in a flat area the render had CRUSHED to near black (reference 0.11,
+render G 0.009 -> 0.021 -> 0.008 over ~5 frames, ratio x2.3, +0.012 code value): a soft key next
+to fast motion spills into a crushed shadow, a huge ln ratio of an invisible change. The frames
+are in sync (render vs reference p99 fit error 0.08 at offset 0 vs 0.22-0.35 at +-1).
+1. `lo_render` 0.05: a pixel is judged only when the RENDER luma (display code) is >= 0.05 as
+   well as the reference (`lo` 0.03). Removed the 734-754 findings on its own (11 -> 0 regions).
+2. Shear guard (`shear()`): pixels where the reference flow's spatial gradient (sum of the four
+   |d flow/dx|, |d flow/dy|, per frame of distance) > `max_shear` 0.5, grown by `shear_grow` 3 px,
+   are not used: motion boundaries and non-rigid motion (hair, a fast hand) where motion blur
+   mixes colours and spatially softened keys see a different neighbourhood. A uniform pan has no
+   gradient. 0.25 / 6 px cost detection (city blob 5 % 2-frame missed): 0.5 / 3 px keeps it.
+   On frames 170-196: v2 19 regions (top 10.5 at 184) -> 8 with the dark gate -> 2 (max 2.84).
+3. Per-shot noise floor (`local_threshold`): local threshold = max(`thresholds.local`, `noise_k`
+   6 x 1.4826 x MAD) of the residuals against the previous frame (per-frame median removed) over
+   the segment. Clean surrogate segments stay at 0.02; real shots 0.022-0.025. `analyse_segment`
+   returns it as `threshold`.
+Tried and dropped: a neighbourhood match test (mean |warp error| over 9-17 px below 0.005-0.008)
+did not remove the real false positives.
+Surrogate additions: `surrogate.add_mover` (textured disc crossing at 6..40..6 px/frame, 8-sample
+motion blur) and `grade(..., soft=True)` (luma and hue keys softened by a 4 px Gaussian), sweep
+kinds `blur` and `blur_soft`. NOTE: v2 already gives 0 FP on them: they do not reproduce the
+real-file mechanism (the real one needed the crushed shadow); kept as regression controls.
+
+## Validation v3 (same sweep, 4 clips, 2026-12-02)
+Detection unchanged from v2: blob 3 % 1-frame 4/4, 2-3-frame 0/4; 5 % 4/4 every run; key 3 %
+3/4, 2/4, 1/4 (1/2/3 frames), 5 % 3/4 (night clip missed), global 2 % 2/4 (v2 1/4), 3 % 4/4,
+pump 8 % 4/4, 4 % 0/4. FP: clean 0, blur 0, blur_soft 0 on all clips; light-in-both 28 -> 0 on
+the night clip, 3 on the fast pan (v2 3), i.e. 31 -> 3 total; mild grade on the night clip
+13 -> 10; 1 FP region per 5 % key run on the fast pan (as v2); global plants leave 3-6 local FP
+regions (v2 2-9).
+
+## Real file v3 (v07 and its re-grade v07b, same edit reference; 1466 frames, 20 shots)
+Tracks 114 (v2) -> 46 on both v07 and v07b; 39 findings each (`--max-findings 0`; budget 10
+per shot, 7 over budget), all local, scores 2.0-4.7 % (median 2.55), shots 2 (10), 3 (5), 5 (10),
+6 (2), 8 (7), 10, 15, 17, 18, 20 (1 each). Top: 1288-1290 dip R 4.7 % [768, 0, 576, 192];
+561-562 up B 4.46 %; 531-532 up B 3.99 %; 96 and 94 up B 3.8 %; 545-547 dip B 3.56 %. The
+fast-motion tops of v2 (184 hand, 747-748) are gone. v07 and v07b give the SAME findings with
+the same scores (to 0.05 %), incl. shot 15 (1146-1147, 3.26 %, next to but not on the halo):
+grade.flicker does not separate the halo version. Runtime 279-325 s wall per `cmr check`
+(two runs at once plus other load; v2 alone 235 s). Not yet eye-checked by the user.
+
+## Halo ground truth (v07 vs v07b, 2026-12-02)
+The colourist found a key that left halos in v07 and replaced it in v07b. Numerically (960 px,
+`v07 - v07b`): 9 of 20 shots changed at all (exactly 0 elsewhere): small grade tweaks of
+0.004-0.007 mean |d| in 8 shots and the halo shot 15 (frames 1107-1154): mean |d| 0.013, peak
+0.127, 44 % of tiles > 0.01; v07 BRIGHTER: by distance from strong reference edges (95th pct
+Sobel) signed +0.033 at the edge, +0.021 at 2-8 px, +0.016 at 16 px, +0.008 at 32 px, ~0 at 64 px
+(960-px units: a broad glow ~60-120 native px, not a thin line); in time the hottest tiles ramp in
+over 1111-1119 to +0.11, hold, dip for 2 frames (1141-1142: +0.07, +0.03) and end by 1150 (it
+follows the subject: tiles move).
+- grade.flicker does NOT see it: excess in the changed area <= 0.013 (v07) vs <= 0.015 (v07b),
+  no finding in shot 15 on either version (the halo is steady and travels with the subject).
+- Halo measure, tried: residual of the render against ONE per-frame quadratic RGB grade fit of
+  the reference (no position terms), smoothed (Gaussian 5 px at 960), 99.5th percentile within
+  2-32 px of strong reference edges, max over 4 frames per shot ("band"): v07 shot 15 = 0.09,
+  v07b shot 15 = 0.04, every other shot of both versions 0.02-0.06. Ranks #1 of 40 shot-versions,
+  1.5x above the next. With per-96-px-tile fits the halo is absorbed (band ratio 7.4 vs 5.6, rank
+  ~9 of 40): the fit must be global per frame or per shot. Not built (one example, 1.5x margin).
+, array level, `tests/grade/validate.py`, 2026-12-02)
 Reference = 20 frames at 640 px of three cleared Artlist clips (walk, night cars, city) plus the
 city clip with a synthetic 16 px/frame pan (2.5 % of the width per frame). Render = STRONG grade
 (`surrogate.grade`): saturation +80 %, chroma rotated 20 deg, S-curve contrast, a constant soft
@@ -77,11 +138,10 @@ v1 used per-tile ln(mean render / mean reference) with reference-change guards; 
 real grade it gave 693 tracks with scores up to 146 % (motion + nonlinear grade).
 
 ## Known limits / next steps
-- Fast motion with motion blur still produces false flicker (real file). Candidates: skip tiles
-  whose reference flow magnitude or temporal blur is high; require the flagged region to be
-  stable in place over the run (a key flicker does not travel with a moving edge); per-frame
-  noise floor from the residual distribution of the shot.
-- Night/low-light material with point lights is noisy (surrogate night clip).
+- v3 removes the two known real false-positive mechanisms (crushed shadow, fast motion); the
+  remaining real findings still need the user's eye check. A key flicker inside a crushed
+  shadow (render luma < 0.05) or on a motion boundary is not judged.
+- Mild grade on the night clip still 10 FP regions.
 - 2-3-frame runs need about 5 % (anchors 2-3 frames away match fewer pixels).
 - Global sensitivity dropped to 3 % with the dark floor.
 - Movie renders only; display-referred both sides assumed. No pumping kind (>= 8 % p-p as events).
