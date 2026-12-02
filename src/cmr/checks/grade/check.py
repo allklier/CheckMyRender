@@ -20,7 +20,7 @@ from ...model import Candidate, Severity
 from ...schemas import check_params
 
 DEFAULTS = {"width": {"high": 640, "fast": 480}, "tile": {"high": 32, "fast": 24},
-            "budget": 10, "max_run": 3, "use_cuts": True}
+            "budget": 10, "max_run": 3, "use_cuts": True, "min_confidence": 0.0}
 THRESHOLDS = {"local": 0.02, "global": 0.015}       # ln units (~ % gain / 100)
 _NUM = {"type": "number", "exclusiveMinimum": 0}
 
@@ -41,12 +41,24 @@ class GradeFlicker(AnalysisCheck):
         tile={"type": "integer", "minimum": 8},
         max_run={"type": "integer", "minimum": 1, "maximum": 6},
         match=_NUM, max_motion=_NUM,
-        use_cuts={"type": "boolean"})
+        use_cuts={"type": "boolean"},
+        noise_k={"type": "number", "minimum": 0}, lo_render={"type": "number", "minimum": 0},
+        max_shear=_NUM,
+        min_confidence={"type": "number", "minimum": 0, "maximum": 1},
+        rank={"type": "object", "additionalProperties": False, "properties": {
+            "weights": {"type": "object", "additionalProperties": False, "properties": {
+                k: {"type": "number", "minimum": 0}
+                for k in ("visibility", "isolation", "texture")}},
+            "activity_scale": _NUM, "motion_scale": _NUM, "texture_scale": _NUM,
+            "crowd": _NUM, "margin_scale": _NUM, "ring": {"type": "integer", "minimum": 0}}})
 
     def settings(self, ctx) -> dict:
         p = {k: (v[ctx.quality] if isinstance(v, dict) else v) for k, v in DEFAULTS.items()}
         p.update({k: v for k, v in (ctx.params or {}).items() if v is not None})
         p["thresholds"] = {**THRESHOLDS, **(ctx.params or {}).get("thresholds", {})}
+        from .core import RANK
+        r = (ctx.params or {}).get("rank") or {}
+        p["rank"] = {**RANK, **r, "weights": {**RANK["weights"], **r.get("weights", {})}}
         return p
 
     def cuts(self, ctx, p):
@@ -61,7 +73,8 @@ class GradeFlicker(AnalysisCheck):
         log = get_log("check." + self.id)
         p = self.settings(ctx)
         cfg = core.GradeCfg(tile=p["tile"], max_run=p["max_run"], thresholds=p["thresholds"],
-                            **{k: p[k] for k in ("match", "max_motion") if k in p})
+                            **{k: p[k] for k in ("match", "max_motion", "noise_k", "lo_render",
+                                                 "max_shear") if k in p})
         cuts = sorted(set(self.cuts(ctx, p)))
         tl = ctx.timeline
         start = tl.program_start or 0
@@ -73,6 +86,7 @@ class GradeFlicker(AnalysisCheck):
         sx = W / ww
         sy = H / (round(H * ww / W / 2) * 2) if ww < W else 1.0
         regs, glob, series, segs, n_frames = [], [], {}, [], 0
+        stats, seg_thr = {}, {}         # ranking: reference features per frame, shot noise floor
         with tempfile.TemporaryDirectory(prefix="cmr_grade_") as td:
             path, first, _info = pipeline.offline_copy(off, Path(td), tl.fps, ctx.ffmpeg_bin,
                                                        ctx.ffprobe_bin, max_width=max(ww, 1280))
@@ -106,8 +120,9 @@ class GradeFlicker(AnalysisCheck):
                         for i in s:
                             read(i)
                         continue
-                    res = core.segment_residuals(s, read, cfg)
+                    res = core.segment_residuals(s, read, cfg, stats)
                     out_s = core.analyse_segment(s, res, cfg)
+                    seg_thr[s[0]] = out_s["threshold"]
                     n_frames += len(s)
                     series.update(out_s["series"])
                     for f, k, e, ch in out_s["local"]:
@@ -118,17 +133,54 @@ class GradeFlicker(AnalysisCheck):
                  n_frames, len(segs), len(regs), len(glob))
         ctx.used_inputs.append("offline")
         tracks = ccore.link_tracks(regs, 1, cuts, pad=int(cfg.tile * sx))
-        kept, over = ccore.select(tracks, 0.0, p["budget"], cuts)
+        # confidence ranking (visibility, isolation, texture; core.confidence), then budget
+        seg_of = {f: s for s in segs for f in s}
+        per_shot = {}
+        for t in tracks:
+            per_shot[seg_of[t.first][0]] = per_shot.get(seg_of[t.first][0], 0) + 1
+        ranked = []
+        for t in tracks:
+            b = max(t.regions, key=lambda r: r.score)
+            x, y, w, h = t.bbox
+            tp_x, tp_y = cfg.tile * sx, cfg.tile * sy
+            box = (int(y // tp_y), int(np.ceil((y + h) / tp_y)),
+                   int(x // tp_x), int(np.ceil((x + w) / tp_x)))
+            shot = seg_of[t.first]
+            feat = core.track_features([r.frame for r in t.regions], t.regions[-1].features[
+                "run_frames"], box, stats, shot, p["rank"])
+            if feat is None:
+                conf, comp = 1.0, {}
+            else:
+                conf, comp = core.confidence(feat, t.score, seg_thr[shot[0]],
+                                             per_shot[shot[0]], p["rank"])
+                comp.update({(k + "_raw" if k == "texture" else k): round(v, 5)
+                             for k, v in feat.items()})
+            ranked.append((conf, t, b, comp))
+        ranked.sort(key=lambda x: (-x[0], -x[1].score))
+        low = [x for x in ranked if x[0] < p["min_confidence"]]
+        import bisect
+        kept, over, used = [], [], {}
+        for x in ranked:
+            if x[0] < p["min_confidence"]:
+                continue
+            sh = bisect.bisect_right(cuts, x[1].first)
+            if used.get(sh, 0) < p["budget"]:
+                used[sh] = used.get(sh, 0) + 1
+                kept.append(x)
+            else:
+                over.append(x)
         info = {"raster": [W, H], "width": ww, "tile": cfg.tile, "quality": ctx.quality,
                 "thresholds": p["thresholds"], "offset": offset, "cuts": len(cuts),
-                "tracks_total": len(tracks), "over_budget": len(over)}
+                "tracks_total": len(tracks), "over_budget": len(over),
+                "below_confidence": len(low), "min_confidence": p["min_confidence"]}
         out = []
-        for rank, t in enumerate(kept, 1):
-            b = max(t.regions, key=lambda r: r.score)
+        for rank, (conf, t, b, comp) in enumerate(kept, 1):
             out.append(Candidate(self.id, 0, t.first, t.last + b.features["run_frames"] - 1,
                                  round(t.score, 2), [{
                                      "kind": "flicker_local", "bbox": t.bbox,
                                      "score": round(t.score, 2), "rank": rank,
+                                     "confidence": round(conf, 4), "ranking": comp,
+                                     "shot_threshold": round(seg_thr[seg_of[t.first][0]], 5),
                                      "frames_hit": len(t.regions), "best_frame": b.frame,
                                      "features": {k: v for k, v in b.features.items()
                                                   if k != "kind"}, **info}]))
@@ -141,6 +193,9 @@ class GradeFlicker(AnalysisCheck):
                              "channel": "RGB"[c],
                              "gain_change_pct": round(100 * float(np.expm1(v)), 2)}, **info}]))
         n_over = len(over) + max(0, len(glob) - p["budget"])
+        if low:
+            out.append(Candidate(self.id, 0, start, stop, 0.0,
+                                 [{"kind": "below_confidence", "count": len(low), **info}]))
         if n_over:
             out.append(Candidate(self.id, 0, start, stop, 0.0,
                                  [{"kind": "over_budget", "count": n_over, **info}]))
@@ -164,6 +219,9 @@ class GradeFlicker(AnalysisCheck):
                        f"{e['segments']} segment(s) analysed; ")
                 msg += "no grade flicker found" if not n else f"{n} finding(s)"
                 out.append(ctx.finding(msg, Severity.PASS if not n else Severity.INFO, **kw))
+            elif kind == "below_confidence":
+                out.append(ctx.finding(f"{e['count']} grade flicker event(s) below min_confidence "
+                                       f"{e['min_confidence']} not listed", Severity.INFO, **kw))
             elif kind == "over_budget":
                 out.append(ctx.finding(f"{e['count']} more grade flicker event(s) beyond the "
                                        f"budget (raise `budget` or `thresholds`)",
@@ -177,5 +235,7 @@ class GradeFlicker(AnalysisCheck):
                 out.append(ctx.finding(
                     f"check: {what} {f['sign']} of {abs(f['gain_change_pct'])} % "
                     f"({f['channel']}, {f['run_frames']}-frame run) not in the edit reference, "
-                    f"{where}, score {e['score']} ({e['frames_hit']} frame(s))", **kw))
+                    f"{where}, score {e['score']}"
+                    + (f", confidence {e['confidence']:.2f}" if "confidence" in e else "")
+                    + f" ({e['frames_hit']} frame(s))", **kw))
         return out

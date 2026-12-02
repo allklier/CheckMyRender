@@ -39,10 +39,78 @@ sweep `validate.py` on cleared stock clips, `CMR_COMP_STOCK`).
    against the previous frame (ln R, G, B). Evidence: bbox, raster [W, H], score (%), sign,
    run_frames, channel, tiles, gain_change_pct. `grade.*` = picture check for waivers.
 
-Params: `thresholds {local 0.02, global 0.015}`, `budget` 10, `width`, `tile`, `max_run` 3,
-`match` 0.015, `max_motion` 0.03, `use_cuts` true. Not in any stock profile or template. v3 knobs (`lo_render` 0.05,
-`max_shear` 0.5, `shear_grow` 3, `noise_k` 6) are `GradeCfg` constants, not profile params.
+Params (strict; 2026-12-02 ranking round): `thresholds {local 0.02, global 0.015}`, `budget` 10
+(per shot, after ranking), `width`, `tile`, `max_run` 3, `match` 0.015, `max_motion` 0.03,
+`use_cuts` true, v3 guards `noise_k` 6 (0 = no noise floor), `lo_render` 0.05, `max_shear` 0.5,
+plus `min_confidence` 0 (0 = list everything, as before) and `rank` (see "Confidence ranking").
+Defaults = the v3 detection unchanged. `shear_grow` 3 stays a `GradeCfg` constant. Not in any
+stock profile or template.
 Cost: ~0.14 s per frame single-threaded at 640 px (6 flows + 6 batched fits per frame).
+
+## Confidence ranking (2026-12-02, D44 addendum 3)
+Detection is unchanged; every local track gets a `confidence` 0..1 and the tracks are ordered and
+budgeted (per shot) by it, ties by raw score. `min_confidence` drops tracks below it (counted in
+one INFO `below_confidence` line). Severity is unchanged (WARN). Global events are not ranked.
+Evidence: `confidence`, `ranking` {visibility, isolation, texture, crowd, margin,
+score_over_threshold, shot_tracks, activity_local, motion_local, activity_shot, motion_shot,
+texture_raw}, `shot_threshold`; `score` stays the raw excess in %.
+Features (`core.reference_stats`, from the REFERENCE, per tile, per frame vs the previous frame;
+collected in `segment_residuals(..., stats)`, the motion from the d=1 flow that is computed
+anyway, so no extra flow): activity = mean |luma change| (motion AND lighting change, display
+code), motion = mean flow length / width per frame, texture = mean |luma - Gaussian 1.5 px|.
+`core.track_features`: local = mean over the finding's box grown by `ring` tiles over frames
+first-1 .. last+run; shot = median over the shot's frames of the frame mean; texture = box only.
+`core.confidence` (weighted geometric mean of three components, each 0..1):
+- visibility = sqrt(vis(local) x vis(shot)), vis = 1 / (1 + activity / `activity_scale` +
+  motion / `motion_scale`): a static area in a calm shot -> 1 (user principle: a mask error is
+  most visible there; under strong motion/lighting change small variations are hard to see).
+- isolation = sqrt(crowd x margin): crowd = 1 / (1 + (tracks in the shot - 1) / `crowd`) (all
+  tracks of the shot before the budget); margin = 1 - exp(-(score / shot noise threshold - 1) /
+  `margin_scale`) (how far it stands above its own shot's residual spread).
+- texture = 1 / (1 + texture / `texture_scale`) (hair, foliage -> low).
+`rank` defaults: `weights {visibility 0.5, isolation 1, texture 0.5}`, `activity_scale` 0.02,
+`motion_scale` 0.005 (0.5 % of the width per frame), `texture_scale` 0.01, `crowd` 2,
+`margin_scale` 0.5, `ring` 1. The scales were set a priori ("a clearly noticeable amount":
+2 % code change per frame, 3 px/frame at 640 px), not fitted. FITTED to the one real label: the
+visibility weight (1 -> 0.5), see the real-file table; everything else is as designed.
+
+### Real file v07 (2026-12-02, high, 1446 frames, 20 shots; 39 local findings as before)
+Labels from the user's eye check: 1288-1290 REAL, 94, 96, 531, 561 FALSE. Raw score order: real
+#1 (4.70) but the false 561 (4.46) is right behind it. Confidence ranks with the shipped weights
+(computed from the recorded components; the run itself used visibility weight 1):
+
+| # | frames | bbox | raw | conf | vis | iso | tex | tracks in shot | label |
+|---|---|---|---|---|---|---|---|---|---|
+| 1 | 1288-1290 | [768,0,576,192] | 4.70 | 0.660 | 0.25 | 0.97 | 0.82 | 1 | REAL |
+| 2 | 1240-1242 | [864,960,96,96] | 2.56 | 0.625 | 0.38 | 0.65 | 0.94 | 1 | |
+| 3 | 561-562 | [864,960,96,96] | 4.46 | 0.575 | 0.56 | 0.48 | 0.86 | 7 | FALSE |
+| 4 | 531-532 | [768,864,96,96] | 3.99 | 0.571 | 0.55 | 0.46 | 0.90 | 7 | FALSE |
+| 5 | 657 | [192,960,96,96] | 2.75 | 0.554 | 0.23 | 0.73 | 0.78 | 1 | |
+| 6 | 1146-1147 | [768,768,192,96] | 3.26 | 0.554 | 0.21 | 0.69 | 0.94 | 1 | |
+| 7 | 545-547 | [768,960,96,96] | 3.56 | 0.524 | 0.49 | 0.44 | 0.78 | 7 | |
+| 8 | 364-365 | [864,768,96,96] | 2.33 | 0.512 | 0.40 | 0.43 | 0.90 | 2 | |
+| 9 | 546-548 | [768,480,96,96] | 2.71 | 0.482 | 0.53 | 0.36 | 0.80 | 7 | |
+| 10 | 94 | [1536,288,96,96] | 3.74 | 0.481 | 0.66 | 0.33 | 0.74 | 14 | FALSE |
+| 11 | 96 | [1536,288,96,96] | 3.81 | 0.480 | 0.65 | 0.33 | 0.73 | 14 | FALSE |
+
+Weight sensitivity (rank of the real one; ranks of 94/96/531/561): v1 i1 t0.5 (as designed) #4,
+false 6/7/2/1; isolation only #1 (0.97 vs best false 0.48), false 14/13/6/5; v0.5 i1 t0.5 #1
+(0.66 vs 0.575); visibility only #36; texture only #26. **The visibility term points the WRONG
+way on the one real label:** its area is NOT static (local activity 0.045/frame, motion 1.6 %
+of the width/frame: the lighting change the user saw), while the false ones sit in calmer areas
+(0.005-0.008). Consistent with the user's note that none of the four was visible by eye; the
+principle may still hold for visibility, but these labels are "real mask defect", not "visible".
+Isolation is what separates them (shot 18 has one track; shot 8 without masks 7, shot 2 14).
+Texture barely separates (hair box 0.0035 vs real 0.0021). Margin over the shot's noise floor
+is similar for all (0.86-0.93). Runtime: 262 s for grade.flicker (v3 alone 235-325 s): the
+features cost nothing measurable.
+
+Surrogate (array level, `surr_conf.py`-style run, 4 clips, defaults of the run v1/i1/t0.5):
+detection unchanged (ranking is after detection). Planted vs false-positive confidence within a
+clip: night cars planted 0.69-0.71, mild-grade FPs 0.25-0.57; fast pan (city 16 px/frame)
+planted 0.23-0.33, FPs 0.24-0.30 (overlap: under a fast pan everything has visibility ~0.09);
+walk 0.40-0.85, city 0.29-0.66 (no FPs). The weakest plants (3 % blob, near the noise floor)
+rank lowest via the margin term.
 
 ## v3 guards (2026-12-02, on top of the v2 method)
 Diagnosis on the real file first: the v2 top finding at frames 747-748 was NOT the hair: its tile
