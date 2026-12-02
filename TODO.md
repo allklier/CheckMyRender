@@ -35,3 +35,6 @@ what exists. Decision numbers (Dn) are in CLAUDE.md. Priority: P1 soon, P2 next,
 - Deferred/out: PSE/flash.
 - P3 (parked, 2026-12-01) premultiply model test for split screens: with the element's matte and both plates, fit the render at the matte edge as `E02*a + E01*(1-a)` vs the doubled premultiply `E02*a^2 + E01*(1-a)`; valid only when the element is not regraded, refocused or repositioned. Not built: the error is rare in Flame comps (user); see CLAUDE.md D37 addendum.
 - P2 performance (2026-12-01; agent/perf in progress): `--jobs N` parallel shots; analysis checks of one shot run concurrently with shared EXR reads. Target: one shot in 1-2 min (10+ min blocks shipping). GPU optimisation not wanted for now (user).
+
+- P2 (2026-12-02): shot-to-shot colour consistency for shots from the same source clip (edit XML event names; per-shot fits as offline/fit.py). See CLAUDE.md Colour-grade QC.
+- P2 (2026-12-02): grade.flicker v3: motion-blur false positives (skip high reference motion/blur, require spatially static runs, per-shot noise floor); calibrate on the user's eye check of the first colour job.
