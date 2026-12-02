@@ -1,7 +1,7 @@
 # src/cmr/checks - check plugins
 
 Every module here is auto-imported by `engine.load_checks()`. Contract: `../CLAUDE.md`.
-Blanking has its own folder: `blanking/CLAUDE.md`; the slate checks (D27): `slate/CLAUDE.md`; offline.colour (D36): `offline/CLAUDE.md`. Decisions: ../../../CLAUDE.md.
+Blanking has its own folder: `blanking/CLAUDE.md`; the slate checks (D27): `slate/CLAUDE.md`; offline.colour (D36): `offline/CLAUDE.md`; grade.flicker (prototype): `grade/CLAUDE.md`. Decisions: ../../../CLAUDE.md.
 
 ## Metadata checks
 Check ids (profiles/final.yaml): container.format, video.codec (codec + profile via value map),

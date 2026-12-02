@@ -176,6 +176,16 @@ def final_shots_from_cuts(cuts, n) -> list[tuple[int, int]]:
     return [(a, b) for a, b in zip(pts, pts[1:]) if b > a]
 
 
+def offline_shots_from_job_edit(cuts, n, off_first, final_first, offset, exclude) -> list[dict]:
+    """Offline shots from the JOB edit's cuts (render file frames): offline copy frame =
+    render frame + final_first - offset - off_first. `exclude` (stringout overlay ranges, offline
+    frames) is given to every shot (akcommon usable_frames clips them to the shot)."""
+    shift = final_first - offset - off_first
+    pts = [0] + sorted({c + shift for c in cuts if 0 < c + shift < n}) + [n]
+    return [{"id": f"E{k + 1:04d}", "rec_in": a, "rec_out": b, "exclude": [list(x) for x in exclude]}
+            for k, (a, b) in enumerate(zip(pts, pts[1:])) if b > a]
+
+
 def offline_shots_from_edit(edit, n) -> list[dict]:
     """Offline shots from its edit (top track wins where events overlap); edit frame 0 = offline
     file frame 0 (UNVERIFIED on real exports: an offline that does not start at the edit's first
@@ -532,6 +542,19 @@ def _prepare(ctx, frames, transform, analysis_width, off, keep) -> Prepared:
         except Exception as e:     # an unreadable edit falls back to the picture cuts
             LOG.warning("offline edit not used: %s", e)
             out["offline_edit_error"] = str(e)
+    elif ctx.inputs.edit:
+        # no edit of its own: the offline runs on the job edit's timeline (render frame number =
+        # offline frame number + offset), so the job edit's cuts are its cuts too (the picture
+        # stringout found extra cuts on a real offline: 28 shots where the edit has 20)
+        try:
+            off_shots = offline_shots_from_job_edit(
+                ctx.inputs.cuts(tl), n_off, off_first,
+                ctx.media.sequence.first if ctx.media.kind == "sequence" else 0,
+                off.get("offset") or 0, [x for s in off_shots for x in s["exclude"]])
+            out["offline_cuts_from"] = "job edit"
+        except Exception as e:     # an unusable edit falls back to the picture cuts
+            LOG.warning("job edit not used for the offline cuts: %s", e)
+            out["offline_edit_error"] = str(e)
     with tempfile.TemporaryDirectory(prefix="cmr_offline_") as tmp, log.phase(LOG, "final scan"):
         fin_luma, small = final_luma_and_copy(frames, transform, Path(tmp), ctx.ffmpeg_bin, tl.fps)
         if ctx.inputs.edit:
@@ -585,7 +608,8 @@ def run_content(ctx, frames, st: "Settings", **kw) -> dict:
     transform = cs.Transform(st.final_space, st.offline_space)
     prep = prepare(ctx, frames, transform, st.analysis_width)
     out = {k: prep.out.get(k) for k in ("matte", "mapping", "offset", "transform",
-                                        "offline_source")}
+                                        "offline_source", "offline_cuts_from",
+                                        "final_cuts_from")}
     shots = []
     for idx, s, m, fin, skip, recs in mapped_shots(frames, prep, st.frames_per_shot):
         r = {"shot": idx + 1, "offline_frames": [s["rec_in"], s["rec_out"]],
