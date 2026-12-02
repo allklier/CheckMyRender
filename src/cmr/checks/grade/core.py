@@ -1,15 +1,25 @@
-"""grade.flicker array code: per-tile grade relationship render vs edit reference, and the
-run-against-both-anchors flicker test. numpy only; independent of the check plumbing so the
-surrogate validation (tests/grade) runs the same functions. Detail: CLAUDE.md in this folder.
+"""grade.flicker array code (v2): does the grade (render as a function of the edit reference)
+of a tile change for 1..max_run frames against BOTH anchor frames? numpy + OpenCV; independent
+of the check plumbing so the surrogate validation (tests/grade) runs the same functions.
+Detail: CLAUDE.md in this folder.
 
-Grade value g[tile, channel] = ln(mean render / mean reference) over the tile's usable pixels
-(reference not too dark, neither picture clipped). Render and reference show the same picture,
-so g follows the grade, not the content, and moves smoothly with motion; a key that flickers
-makes g jump for 1..max_run frames against BOTH anchors (the frames before and after the run).
-The per-frame median of g over all tiles (the global grade) is taken out before the local test,
-so a grade animation or a whole-frame jump is not local flicker; the global series gets the same
-test (kind `global`). A tile whose REFERENCE itself jumps over the run (a light, a fast mover)
-is not judged: what the reference shows is source content, not the grade.
+Per tested frame m and anchor frame a (|a - m| = 1..max_run): the anchor's reference AND render
+are warped onto m with DIS flow computed on the REFERENCE (it has no grade flicker, so the flow
+is not bent by the defect; m -> a directly). Usable pairs: target inside the frame, motion below
+`max_motion`, the warped reference matches m's reference (occlusions, flow failures out),
+neither picture clipped, reference not too dark. Per tile a grade curve is fitted on the warped
+anchor pairs: render_c = f_c(reference RGB, x, y) (constant, linear, squared terms, and a linear
+position term for a window edge inside the tile). The residual of frame m against it is
+res[m, a][tile, c] = ln(sum render_m / sum f(reference_m)) over the same pixels (m's pixels whose
+reference the warped anchor matches within `match`: the content the anchor shows too). Content change under any smooth grade stays on the
+curve; a key that flickers leaves it.
+
+A run m = n..n+k-1 is flicker when every run frame's residual against the anchor before the run
+(n-1) AND the one after it (n+k) has the same sign and is at least the threshold (excess = the
+smallest). Global: the same test on the per-frame median over tiles; when it fires, the local
+test runs on residual - median (a whole-frame grade jump is one `global` finding, not a local
+one per tile); otherwise local residuals are absolute (no median shift for a key covering most
+of the frame: it then reads as `global`).
 """
 from __future__ import annotations
 
@@ -18,7 +28,6 @@ from dataclasses import dataclass, field
 import numpy as np
 
 LUMA = np.array([0.2126, 0.7152, 0.0722], np.float32)
-EPS = 1e-4
 
 
 @dataclass
@@ -26,125 +35,165 @@ class GradeCfg:
     tile: int = 32               # working pixels
     lo: float = 0.03             # reference luma below = too dark to judge (display code values)
     hi: float = 0.97             # any channel at/above = clipped (render or reference)
-    min_valid: float = 0.5       # share of usable pixels a tile needs
+    match: float = 0.015         # warped anchor reference vs m's reference, max channel abs
+    max_motion: float = 0.03     # flow longer than this x width per frame of distance = not used
+    min_test: float = 0.3        # share of a tile's pixels the tested frame needs
+    floor: float = 0.02          # display code value added to both sums (per pixel): dark floor
+    ridge: float = 1e-3
     max_run: int = 3
     thresholds: dict = field(default_factory=lambda: {"local": 0.02, "global": 0.015})
-    ref_guard: float = 0.03      # reference tile beyond its own anchors by more (ln) = not judged
-    valid_guard: float = 0.05    # usable-pixel share beyond its anchors by more = not judged
-    motion_k: float = 0.2        # local limit + motion_k x reference content change (ln)
+    flow_preset: int = 1         # cv2.DISOPTICAL_FLOW_PRESET_FAST (comp.core uses 2 = MEDIUM)
     min_tiles: int = 1
 
 
-def tile_stats(render, ref, cfg: GradeCfg):
-    """render, ref: float32 [h, w, 3] display RGB 0..1, same size. -> dict of tile arrays
-    g [ty, tx, 3] (NaN = not usable), le [ty, tx] (ln reference luma mean, all pixels),
-    ls [ty, tx] (ln reference luma std + floor: structure/motion guard)."""
+def usable(rgb_ref, rgb_ren, cfg: GradeCfg):
+    def mx(a):
+        return np.maximum(np.maximum(a[..., 0], a[..., 1]), a[..., 2])
+    y = 0.2126 * rgb_ref[..., 0] + 0.7152 * rgb_ref[..., 1] + 0.0722 * rgb_ref[..., 2]
+    return (y >= cfg.lo) & (mx(rgb_ref) < cfg.hi) & (mx(rgb_ren) < cfg.hi)
+
+
+def flow(ref_from, ref_to, cfg: GradeCfg):
+    """DIS flow on the reference's luma (8-bit, gamma-encoded display values): each pixel of
+    `ref_from` -> its place in `ref_to` (cv2.DISOpticalFlow_create(preset).calc(I0, I1, None))."""
+    import cv2
+    a = (np.clip(ref_from @ LUMA, 0, 1) * 255).astype(np.uint8)
+    b = (np.clip(ref_to @ LUMA, 0, 1) * 255).astype(np.uint8)
+    return cv2.DISOpticalFlow_create(cfg.flow_preset).calc(a, b, None)
+
+
+def _tiles(x, t, ty, tx):
+    """[ty*t, tx*t, ...] -> [ty*tx, t*t, ...]"""
+    s = x.shape[2:]
+    return x.reshape(ty, t, tx, t, *s).swapaxes(1, 2).reshape(ty * tx, t * t, *s)
+
+
+def _features(E, t):
+    """[T, P, 3] reference colours -> [T, P, 9] fit features (1, RGB, RGB^2, x, y in the tile)."""
+    T, P = E.shape[:2]
+    yy, xx = np.divmod(np.arange(P, dtype=np.float32), t)
+    pos = np.stack([xx / t - 0.5, yy / t - 0.5], -1)[None].repeat(T, 0)
+    return np.concatenate([np.ones((T, P, 1), np.float32), E, E * E, pos], -1)
+
+
+def residual(ren_m, ref_m, ren_a, ref_a, d, cfg: GradeCfg):
+    """Residual of frame m against the grade curve fitted on anchor a (d = |a - m| frames):
+    [ty, tx, 3] ln ratio (NaN = not judged)."""
+    from ..comp.core import warp
+    from ..comp.flicker import _inside
     t = cfg.tile
-    h, w = ref.shape[:2]
+    h, w = ref_m.shape[:2]
     ty, tx = h // t, w // t
-    R = np.asarray(render[:ty * t, :tx * t, :3], np.float32)
-    E = np.asarray(ref[:ty * t, :tx * t, :3], np.float32)
-    R = np.nan_to_num(R)
-    E = np.nan_to_num(E)
-    ye = E @ LUMA
-    ok = (ye >= cfg.lo) & (E.max(-1) < cfg.hi) & (R.max(-1) < cfg.hi)
-
-    def tsum(x):                     # [ty*t, tx*t, ...] -> [ty, tx, ...]
-        return x.reshape(ty, t, tx, t, *x.shape[2:]).sum(axis=(1, 3))
-    n = tsum(ok.astype(np.float32))
-    okf = ok[..., None].astype(np.float32)
-    sr = tsum(R * okf)
-    se = tsum(E * okf)
-    good = (n >= cfg.min_valid * t * t)[..., None] & (sr > EPS * t) & (se > EPS * t)
-    g = np.where(good, np.log(np.maximum(sr, EPS) / np.maximum(se, EPS)), np.nan)
-    m1 = tsum(ye) / (t * t)
-    m2 = tsum(ye * ye) / (t * t)
-    sd = np.sqrt(np.maximum(m2 - m1 * m1, 0))
-    return {"g": g.astype(np.float32), "nv": (n / (t * t)).astype(np.float32),
-            "lm": (tsum(np.log(ye + 0.01)) / (t * t)).astype(np.float32),
-            "lc": np.log(tsum(E) / (t * t) + 0.01).astype(np.float32), "le": np.log(m1 + 0.01).astype(np.float32),
-            "ls": np.log(sd + 0.01).astype(np.float32)}
-
-
-def beyond(x, a, b):
-    """x [k, ...] run values, a/b anchors [...]: signed excess of the WHOLE run beyond the
-    anchors' envelope (positive = above both, negative = below both, 0 = inside or mixed)."""
-    hi = np.maximum(a, b)
-    lo = np.minimum(a, b)
-    up = np.min(x - hi, axis=0)
-    dn = np.min(lo - x, axis=0)
-    return np.where(up > 0, up, np.where(dn > 0, -dn, 0.0))
+    H, W = ty * t, tx * t
+    f = flow(ref_m[:H, :W], ref_a[:H, :W], cfg)
+    wE = warp(np.ascontiguousarray(ref_a[:H, :W]), f)
+    wR = warp(np.ascontiguousarray(ren_a[:H, :W]), f)
+    Em, Rm = ref_m[:H, :W], ren_m[:H, :W]
+    ok = (usable(Em, Rm, cfg) & usable(wE, wR, cfg) & _inside(f) &
+          (np.hypot(f[..., 0], f[..., 1]) <= cfg.max_motion * W * d) &
+          (np.abs(wE - Em) <= cfg.match).all(-1))
+    Ea, Ra, wa = _tiles(wE, t, ty, tx), _tiles(wR, t, ty, tx), _tiles(ok, t, ty, tx)
+    # tested pixels: m's pixels whose content the anchor shows too (the warped reference matches)
+    Et, Rt, wt = _tiles(Em, t, ty, tx), _tiles(Rm, t, ty, tx), _tiles(ok, t, ty, tx)
+    X = _features(Ea, t) * wa[..., None]
+    Xt = X.transpose(0, 2, 1)
+    A = Xt @ X
+    n = wa.sum(1).astype(np.float32)
+    A += (cfg.ridge * np.maximum(n, 1))[:, None, None] * np.eye(X.shape[-1], dtype=np.float32)
+    B = Xt @ (Ra * wa[..., None])
+    coef = np.linalg.solve(A.astype(np.float64), B.astype(np.float64)).astype(np.float32)
+    pred = _features(Et, t) @ coef
+    sr = (Rt * wt[..., None]).sum(1)
+    sp = (pred * wt[..., None]).sum(1)
+    good = (wt.sum(1) >= cfg.min_test * t * t)[:, None] & \
+        (sr > 1e-3) & (sp > 1e-3)
+    # relative change with a dark floor: in deep shadows a few code values are a large ratio
+    nt = wt.sum(1)[:, None].astype(np.float32)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        r = np.where(good, np.log((sr + cfg.floor * nt) / (np.maximum(sp, 0) + cfg.floor * nt)),
+                     np.nan)
+    return r.reshape(ty, tx, 3).astype(np.float32)
 
 
-def analyse_segment(frames, stats, cfg: GradeCfg):
-    """frames: render frame indices of one shot (consecutive); stats: list of tile_stats dicts.
-    -> {"local": [(frame, run, excess [ty, tx] signed, channel-max), ...] above threshold maps,
-        "global": [(frame, run, excess, channel)], "series": {frame: global grade [3]}}"""
+def _both(rp, rq):
+    lo = np.minimum(rp, rq)
+    hi = np.maximum(rp, rq)
+    return np.nan_to_num(np.where(lo > 0, lo, np.where(hi < 0, hi, 0.0)), nan=0.0)
+
+
+def segment_residuals(frames, read, cfg: GradeCfg):
+    """frames: consecutive render frame indices of one shot; read(i) -> (render, reference)
+    float32 [h, w, 3]. Rolling window of 2 x max_run + 1 frames. -> {(m, a): residual}."""
+    buf, res = {}, {}
     N = len(frames)
-    g = np.stack([s["g"] for s in stats])            # [N, ty, tx, 3]
-    le = np.stack([s["le"] for s in stats])
-    ls = np.stack([s["ls"] for s in stats])
-    nv = np.stack([s["nv"] for s in stats])
-    lm = np.stack([s["lm"] for s in stats])
-    lc = np.stack([s["lc"] for s in stats])                   # [N, ty, tx, 3]
-    with np.errstate(all="ignore"):
-        G = np.nanmedian(g.reshape(N, -1, 3), axis=1)    # [N, 3]
-    r = g - G[:, None, None, :]
-    out_l, out_g = [], []
+    D = cfg.max_run
+    for j in range(N + D):
+        if j < N:
+            buf[j] = read(frames[j])
+        m = j - D
+        if 0 <= m < N:
+            for a in range(max(0, m - D), min(N, m + D + 1)):
+                if a != m:
+                    res[(frames[m], frames[a])] = residual(buf[m][0], buf[m][1], buf[a][0],
+                                                           buf[a][1], abs(a - m), cfg)
+            buf.pop(m - D, None)
+    return res
+
+
+def analyse_segment(frames, res, cfg: GradeCfg):
+    """-> {"local": [(frame, run [ty,tx], excess [ty,tx] signed, channel [ty,tx])],
+          "global": [(frame, run, excess, channel)], "series": {frame: median residual vs
+          the previous frame [3]}}"""
+    N = len(frames)
     thr_l, thr_g = cfg.thresholds["local"], cfg.thresholds["global"]
-    best = {}                                        # (n) -> best local map over k
+    med = {key: np.nanmedian(v.reshape(-1, 3), 0) if np.isfinite(v).any() else np.zeros(3)
+           for key, v in res.items()}
+    best, gbest = {}, {}
     for n in range(1, N - 1):
         for k in range(1, cfg.max_run + 1):
-            q = n + k
-            if q >= N:
+            if n + k >= N:
                 break
-            p = n - 1
-            ex = beyond(r[n:q], r[p], r[q])          # [ty, tx, 3]
-            ex = np.nan_to_num(ex, nan=0.0)
-            ref = np.max(np.abs(np.stack([beyond(le[n:q], le[p], le[q]),
-                                          beyond(ls[n:q], ls[p], ls[q]),
-                                          beyond(lm[n:q], lm[p], lm[q])])), axis=0)
-            # the usable-pixel set changes (pixels crossing the dark/clip limits): not judged
-            moved = np.abs(beyond(nv[n:q], nv[p], nv[q])) > cfg.valid_guard
+            p, q = frames[n - 1], frames[n + k]
+            # global: medians through the same rule
+            gx = None
+            for j in range(k):
+                m = frames[n + j]
+                e = _both(med[(m, p)], med[(m, q)])
+                gx = e if gx is None else np.where(np.sign(gx) == np.sign(e),
+                                                   np.sign(e) * np.minimum(abs(gx), abs(e)), 0.0)
+            c = int(np.argmax(np.abs(gx)))
+            glob = abs(gx[c]) >= thr_g
+            if glob and (n not in gbest or abs(gx[c]) > abs(gbest[n][1])):
+                gbest[n] = (k, float(gx[c]), c)
+            ex = None
+            for j in range(k):
+                m = frames[n + j]
+                rp, rq = res[(m, p)], res[(m, q)]
+                if glob:
+                    rp, rq = rp - med[(m, p)], rq - med[(m, q)]
+                e = _both(rp, rq)
+                ex = e if ex is None else np.where(np.sign(ex) == np.sign(e),
+                                                   np.sign(e) * np.minimum(abs(ex), abs(e)), 0.0)
             ch = np.argmax(np.abs(ex), axis=-1)
             e = np.take_along_axis(ex, ch[..., None], -1)[..., 0]
-            # content change (reference, ln-luma and per-channel ln tile means) between the run and its anchors:
-            # under a nonlinear grade a tile's ratio moves with its content, so the threshold
-            # rises with the change (a fast mover is judged against a higher limit)
-            chg = np.max(np.maximum(np.abs(lm[n:q] - lm[p]), np.abs(lm[n:q] - lm[q])), axis=0)
-            chc = np.max(np.maximum(np.abs(lc[n:q] - lc[p]), np.abs(lc[n:q] - lc[q])), axis=(0, 3))
-            chg = np.maximum(chg, chc)       # luma or colour content change
-            e = np.where((ref > cfg.ref_guard) | moved |
-                         (np.abs(e) < cfg.thresholds["local"] + cfg.motion_k * chg), 0.0, e)
             prev = best.get(n)
             if prev is None:
-                best[n] = (k, e, ch)
-            else:                                    # keep the run length with more excess
+                best[n] = (np.full(e.shape, k), e, ch)
+            else:
                 take = np.abs(e) > np.abs(prev[1])
                 best[n] = (np.where(take, k, prev[0]), np.where(take, e, prev[1]),
                            np.where(take, ch, prev[2]))
-            # global: whole-frame grade beyond both anchors, unless the reference jumps too
-            gx = beyond(G[n:q], G[p], G[q])
-            c = int(np.argmax(np.abs(gx)))
-            refg = abs(float(beyond(np.median(le[n:q].reshape(k, -1), 1),
-                                    np.median(le[p]), np.median(le[q]))))
-            if abs(gx[c]) >= thr_g and refg <= cfg.ref_guard:
-                out_g.append((frames[n], k, float(gx[c]), c))
-    for n, (k, e, ch) in best.items():
-        if np.any(np.abs(e) >= thr_l):
-            out_l.append((frames[n], k, e, ch))
-    # one global event per start frame: the run length with most excess
-    gbest = {}
-    for f, k, v, c in out_g:
-        if f not in gbest or abs(v) > abs(gbest[f][1]):
-            gbest[f] = (k, v, c)
-    return {"local": out_l, "global": [(f, k, v, c) for f, (k, v, c) in sorted(gbest.items())],
-            "series": {frames[i]: [round(float(x), 5) for x in G[i]] for i in range(N)}}
+    loc = [(frames[n], k, e, ch) for n, (k, e, ch) in sorted(best.items())
+           if np.any(np.abs(e) >= thr_l)]
+    series = {frames[i]: [round(float(x), 5) for x in med[(frames[i], frames[i - 1])]]
+              for i in range(1, N)}
+    return {"local": loc, "global": [(frames[n], k, v, c) for n, (k, v, c) in sorted(gbest.items())],
+            "series": series}
 
 
 def regions(frame, run, e, ch, cfg: GradeCfg, scale_x, scale_y):
-    """Connected tiles (8-neighbour) with |excess| >= the local threshold -> core.Region list
-    (bbox in native pixels, score = largest |excess| in %, features)."""
+    """Connected tiles (8-neighbour) with |excess| >= the local threshold -> comp.core.Region
+    list (bbox in native pixels, score = largest |excess| in %, features)."""
     import cv2
     from ..comp.core import Region
     m = (np.abs(e) >= cfg.thresholds["local"]).astype(np.uint8)

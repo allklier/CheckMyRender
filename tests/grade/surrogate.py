@@ -13,23 +13,44 @@ STOCK = Path(os.environ.get("CMR_COMP_STOCK", "")).expanduser()     # cleared st
 CLIPS = {"walk": "116292_*", "cars": "123090_*", "city": "166036_*"}
 
 
-def clip_frames(name, n=24, width=960, start=48):
+def clip_frames(name, n=24, width=640, start=48, pan=0):
     from akcommon.editorial import decode
     path = next(STOCK.glob(CLIPS[name]))
     info = decode.probe(path)
-    rd = decode.FrameReader(info, width=width, hwaccel="none", start=start, count=n)
+    rd = decode.FrameReader(info, width=width + pan * n, hwaccel="none", start=start, count=n)
     fr = [f for b in rd.batches(8) for f in b]
     out = np.stack(fr[:n]).astype(np.float32)
+    if pan:                             # fast synthetic camera pan: pan px per frame
+        h = int(round(out.shape[1] * width / out.shape[2] / 2)) * 2
+        out = np.stack([out[i, :h, i * pan:i * pan + width] for i in range(n)])
     if name in ("walk", "city"):        # LOG clips: a simple display-ish contrast so the
         out = np.clip((out - 0.1) / 0.6, 0, 1) ** 1.3   # reference is not flat
     return out
 
 
-def grade(ref, t, n):
-    """Base grade: contrast + warm, gain animates slowly (+8 % over the clip)."""
+def grade(ref, t, n, strong=True):
+    """Base grade, gain animates slowly (+8 % over the clip). strong: S-curve contrast,
+    saturation +80 %, hue rotation 20 deg, a constant soft window (+15 % warm) and a constant
+    luma-key secondary (highlights cooler, shadows lifted): stays the same every frame."""
     g = 1.0 + 0.08 * t / max(n - 1, 1)
-    x = np.clip(ref, 0, 1) ** 0.9 * np.array([1.04, 1.0, 0.93], np.float32) * g
-    return np.clip(x, 0, 1).astype(np.float32)
+    x = np.clip(ref, 0, 1)
+    if not strong:
+        x = x ** 0.9 * np.array([1.04, 1.0, 0.93], np.float32) * g
+        return np.clip(x, 0, 1).astype(np.float32)
+    h, w = x.shape[:2]
+    y = (x @ np.array([0.2126, 0.7152, 0.0722], np.float32))[..., None]
+    c = x - y
+    a = np.deg2rad(20)                   # rotate chroma about the grey axis (Rodrigues)
+    k = np.ones(3, np.float32) / np.sqrt(3)
+    c = c * np.cos(a) + np.cross(k, c) * np.sin(a) + k * (c @ k)[..., None] * (1 - np.cos(a))
+    x = y + 1.8 * c
+    x = 1 / (1 + np.exp(-6 * (np.clip(x, -0.2, 1.2) - 0.5)))         # S-curve
+    x = (x - 0.0474) / (0.9526 - 0.0474)
+    win = blob(h, w, 0.3, 0.6, 0.15)[..., None]                       # constant window
+    x = x * (1 + win * np.array([0.15, 0.05, -0.08], np.float32))
+    key = np.clip((y - 0.6) / 0.2, 0, 1)                             # constant luma secondary
+    x = x * (1 + key * np.array([-0.06, 0, 0.08], np.float32)) + 0.03 * (1 - y)
+    return np.clip(x * g, 0, 1).astype(np.float32)
 
 
 def blob(h, w, cx, cy, r):
@@ -43,7 +64,7 @@ def luma_key(fr, lo=0.35, hi=0.55):
     return np.clip((y - lo) / (hi - lo), 0, 1).astype(np.float32)
 
 
-def make(ref, kind="clean", amp=0.04, run=1, at=10, light_ref=False, period=6):
+def make(ref, kind="clean", amp=0.04, run=1, at=10, light_ref=False, period=6, strong=True):
     """-> (render, reference, truth {frame: mask or None})"""
     n, h, w = ref.shape[:3]
     ref = ref.copy()
@@ -52,7 +73,7 @@ def make(ref, kind="clean", amp=0.04, run=1, at=10, light_ref=False, period=6):
         m = blob(h, w, 0.25, 0.3, 0.08)
         for i in range(n):
             ref[i] = np.clip(ref[i] * (1 + 0.25 * m[..., None] * ((i * 7) % 3 == 0)), 0, 1)
-    ren = np.stack([grade(ref[i], i, n) for i in range(n)])
+    ren = np.stack([grade(ref[i], i, n, strong) for i in range(n)])
     M = blob(h, w, 0.65, 0.45, 0.07)
     for i in range(n):
         f = 0.0
@@ -73,7 +94,6 @@ def detect(ren, ref, cfg=None, cuts=()):
     """Array-level run of the check's core: (local regions, global events)."""
     from cmr.checks.grade import core
     cfg = cfg or core.GradeCfg()
-    st = [core.tile_stats(ren[i], ref[i], cfg) for i in range(len(ren))]
     segs, cur = [], []
     for i in range(len(ren)):
         if cur and i in cuts:
@@ -83,10 +103,11 @@ def detect(ren, ref, cfg=None, cuts=()):
     segs.append(cur)
     regs, glob = [], []
     for s in segs:
-        res = core.analyse_segment(s, [st[i] for i in s], cfg)
-        for f, k, e, ch in res["local"]:
+        res = core.segment_residuals(s, lambda i: (ren[i], ref[i]), cfg)
+        out = core.analyse_segment(s, res, cfg)
+        for f, k, e, ch in out["local"]:
             regs += core.regions(f, k, e, ch, cfg, 1.0, 1.0)
-        glob += res["global"]
+        glob += out["global"]
     return regs, glob
 
 

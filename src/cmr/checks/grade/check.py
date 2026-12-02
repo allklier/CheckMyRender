@@ -1,7 +1,7 @@
 """`grade.flicker`: localised grade flicker that the render has and the edit reference does not
 (a grading key/window jumping for 1..3 frames). Analysis tier; needs the job input `offline`
 (the edit reference: same timeline 1:1 after its `offset`, display-referred, base grade only);
-the job `edit` (cuts) is used when given. Movie renders only (v1). Numbers only (D34).
+the job `edit` (cuts) is used when given. Movie renders only. Numbers only (D34).
 
 Findings: one per flicker track (render frames, evidence[0].bbox/raster in the render's native
 pixels: spatial-waiver contract), kinds `local` and `global` (whole-frame grade jump), INFO when
@@ -19,8 +19,8 @@ from ...log import get as get_log
 from ...model import Candidate, Severity
 from ...schemas import check_params
 
-DEFAULTS = {"width": {"high": 960, "fast": 480}, "tile": {"high": 32, "fast": 16},
-            "budget": 10, "max_run": 3, "use_cuts": True, "ref_guard": 0.03}
+DEFAULTS = {"width": {"high": 640, "fast": 480}, "tile": {"high": 32, "fast": 24},
+            "budget": 10, "max_run": 3, "use_cuts": True}
 THRESHOLDS = {"local": 0.02, "global": 0.015}       # ln units (~ % gain / 100)
 _NUM = {"type": "number", "exclusiveMinimum": 0}
 
@@ -40,7 +40,7 @@ class GradeFlicker(AnalysisCheck):
         width={"type": "integer", "minimum": 128},
         tile={"type": "integer", "minimum": 8},
         max_run={"type": "integer", "minimum": 1, "maximum": 6},
-        ref_guard=_NUM,
+        match=_NUM, max_motion=_NUM,
         use_cuts={"type": "boolean"})
 
     def settings(self, ctx) -> dict:
@@ -61,7 +61,7 @@ class GradeFlicker(AnalysisCheck):
         log = get_log("check." + self.id)
         p = self.settings(ctx)
         cfg = core.GradeCfg(tile=p["tile"], max_run=p["max_run"], thresholds=p["thresholds"],
-                            ref_guard=p["ref_guard"])
+                            **{k: p[k] for k in ("match", "max_motion") if k in p})
         cuts = sorted(set(self.cuts(ctx, p)))
         tl = ctx.timeline
         start = tl.program_start or 0
@@ -70,6 +70,9 @@ class GradeFlicker(AnalysisCheck):
         offset = off.get("offset") or 0
         W, H = frames.width, frames.height
         ww = min(p["width"], W)
+        sx = W / ww
+        sy = H / (round(H * ww / W / 2) * 2) if ww < W else 1.0
+        regs, glob, series, segs, n_frames = [], [], {}, [], 0
         with tempfile.TemporaryDirectory(prefix="cmr_grade_") as td:
             path, first, _info = pipeline.offline_copy(off, Path(td), tl.fps, ctx.ffmpeg_bin,
                                                        ctx.ffprobe_bin, max_width=max(ww, 1280))
@@ -77,39 +80,42 @@ class GradeFlicker(AnalysisCheck):
             # render index i <-> offline number i - offset (movie numbers = indices) -> copy index
             r0 = max(start, offset + first)
             r1 = min(stop, ref.count - 1 + offset + first)
-            stats, idx = {}, []
             if r1 >= r0:
-                it_r = frames.iter(r0, r1 + 1, width=ww)
-                it_e = ref.iter(r0 - offset - first, r1 + 1 - offset - first, width=ww)
-                for (i, R), (_j, E) in zip(it_r, it_e):
+                it = zip(frames.iter(r0, r1 + 1, width=ww),
+                         ref.iter(r0 - offset - first, r1 + 1 - offset - first, width=ww))
+                idx = list(range(r0, r1 + 1))
+                cur = []                    # segments: consecutive frames, never across a cut
+                for i in idx:
+                    if cur and i in cuts:
+                        segs.append(cur)
+                        cur = []
+                    cur.append(i)
+                if cur:
+                    segs.append(cur)
+
+                def read(i):
+                    (j, R), (_k, E) = next(it)
+                    if j != i:
+                        raise RuntimeError(f"render frame {j} decoded where {i} was expected")
                     if E.shape != R.shape:
                         import cv2
                         E = cv2.resize(E, (R.shape[1], R.shape[0]), interpolation=cv2.INTER_AREA)
-                    stats[i] = core.tile_stats(R, E, cfg)
-                    idx.append(i)
+                    return R, E
+                for s in segs:
+                    if len(s) < 3:
+                        for i in s:
+                            read(i)
+                        continue
+                    res = core.segment_residuals(s, read, cfg)
+                    out_s = core.analyse_segment(s, res, cfg)
+                    n_frames += len(s)
+                    series.update(out_s["series"])
+                    for f, k, e, ch in out_s["local"]:
+                        regs += core.regions(f, k, e, ch, cfg, sx, sy)
+                    glob += out_s["global"]
             ref.close()
-        sx = W / ww
-        sy = H / (round(H * ww / W / 2) * 2) if ww < W else 1.0
-        # segments: consecutive frames, never across a cut
-        segs, cur = [], []
-        for i in idx:
-            if cur and (i != cur[-1] + 1 or i in cuts):
-                segs.append(cur)
-                cur = []
-            cur.append(i)
-        if cur:
-            segs.append(cur)
-        regs, glob, series = [], [], {}
-        for s in segs:
-            if len(s) < 3:
-                continue
-            res = core.analyse_segment(s, [stats[i] for i in s], cfg)
-            series.update(res["series"])
-            for f, k, e, ch in res["local"]:
-                regs += core.regions(f, k, e, ch, cfg, sx, sy)
-            glob += res["global"]
         log.info("%d frame(s) in %d segment(s), %d local region(s), %d global event(s)",
-                 len(idx), len(segs), len(regs), len(glob))
+                 n_frames, len(segs), len(regs), len(glob))
         ctx.used_inputs.append("offline")
         tracks = ccore.link_tracks(regs, 1, cuts, pad=int(cfg.tile * sx))
         kept, over = ccore.select(tracks, 0.0, p["budget"], cuts)
