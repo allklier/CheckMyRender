@@ -4,7 +4,7 @@ Video QC suite for Rocky Linux and macOS on Apple Silicon. Command-line QC for r
 Flame and other finishing apps: an idiot-check that speeds up delivery without missing errors. It checks
 the settings of a file against a delivery spec, and inspects picture, sound and the slate of ad spots.
 
-> **Status: 0.2.1 (on top of 0.2.0's comp QC: slate reading for fonts with narrow zeros, per-shot mattes/sources in the shot list, parallel shots with `--jobs N` and about 3x faster analysis per shot)** Tested on generated media and on real renders (Rocky Linux 9 and
+> **Status: 0.2.2 (offline checks cut at the job edit's cuts; colour-grade QC prototype `grade.flicker`, off by default; on top of 0.2.1: narrow-zero slate OCR, per-shot inputs, `--jobs N`)** Tested on generated media and on real renders (Rocky Linux 9 and
 > Apple Silicon macOS, ffmpeg 7.1.1). Use it as a second pair of eyes, not as the final authority: the blanking
 > check in particular is noisy on long-form material until the planned ML verifier. Known limits and the next
 > steps are in [TODO.md](TODO.md).
@@ -49,9 +49,9 @@ that results may differ).
 You get a bundle `cmr-<version>-bundle.tar.gz`:
 
 ```
-tar xzf cmr-0.2.1-bundle.tar.gz
-cmr-0.2.1/install.sh --dry-run        # shows every step, changes nothing
-cmr-0.2.1/install.sh
+tar xzf cmr-0.2.2-bundle.tar.gz
+cmr-0.2.2/install.sh --dry-run        # shows every step, changes nothing
+cmr-0.2.2/install.sh
 cmr doctor
 ```
 

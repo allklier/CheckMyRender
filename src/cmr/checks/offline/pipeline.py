@@ -542,10 +542,12 @@ def _prepare(ctx, frames, transform, analysis_width, off, keep) -> Prepared:
         except Exception as e:     # an unreadable edit falls back to the picture cuts
             LOG.warning("offline edit not used: %s", e)
             out["offline_edit_error"] = str(e)
-    elif ctx.inputs.edit:
+    elif ctx.inputs.edit and off.get("offset") is not None:
         # no edit of its own: the offline runs on the job edit's timeline (render frame number =
         # offline frame number + offset), so the job edit's cuts are its cuts too (the picture
-        # stringout found extra cuts on a real offline: 28 shots where the edit has 20)
+        # stringout found extra cuts on a real offline: 28 shots where the edit has 20). Only
+        # with a CONFIGURED offset: an assumed 0 places the cuts wrongly on an offline numbered
+        # differently, and the stringout is what measures the offset then
         try:
             off_shots = offline_shots_from_job_edit(
                 ctx.inputs.cuts(tl), n_off, off_first,

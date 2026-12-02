@@ -40,3 +40,4 @@ what exists. Decision numbers (Dn) are in CLAUDE.md. Priority: P1 soon, P2 next,
 - P2 (2026-12-02): grade.flicker v3: motion-blur false positives (skip high reference motion/blur, require spatially static runs, per-shot noise floor); calibrate on the user's eye check of the first colour job.
 - P2 (2026-12-02): halo check candidate (global-fit edge-band residual, see D44 addendum); collect more real halo cases first. Also: input pick-latest tie-breaker for letter suffixes (v07 vs v07b).
 - P2 (2026-12-02): grade.flicker isolation by events in time (D44 addendum 5), visibility weight 0; validate with two simultaneous nearby planted chatters. Collect labels from each real colour job (eye checks of the top findings).
+- P3 (2026-12-02): tests/test_shot_list_media.py::test_parallel_shots_match_sequential failed once inside the full suite (passes alone): flaky under load, investigate.

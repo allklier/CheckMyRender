@@ -73,8 +73,9 @@ surrogate builder
 1. Offline cuts + overlay holdouts: akcommon `analyze_stringout` (StringoutParams(sha1=False),
    CPU). With `inputs.offline.edit`: shots from the edit (top track wins, edit frame 0 =
    offline frame 0; UNVERIFIED on real exports; a read error falls back to the picture cuts).
-   Without an offline edit but WITH the job `edit` (2026-12-02): the offline's shots are the job
-   edit's cuts shifted by the offset (`offline_shots_from_job_edit`: offline copy frame = render
+   Without an offline edit but WITH the job `edit` AND a configured offset (2026-12-02; without a
+   configured offset the stringout stays, because it is what measures the offset): the offline's
+   shots are the job edit's cuts shifted by the offset (`offline_shots_from_job_edit`: offline copy frame = render
    frame + final first number - offset - offline first number; the stringout's overlay ranges
    are kept); report `inputs.used` lists `edit`. Reason: on a real job the picture stringout
    found 28 shots where the edit has 20 (first cut 90 vs 77).

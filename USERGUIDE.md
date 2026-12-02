@@ -6,7 +6,7 @@ against a **spec sheet** (what the delivery must be) using a **profile** (how st
 looks at every frame and every audio sample, and reports each problem with **timecode and
 frame number**.
 
-> **Status: 0.2.1.** The checks pass their test suite on generated media and on a few
+> **Status: 0.2.2.** The checks pass their test suite on generated media and on a few
 > real files (see the "Known limits" of each check). Results on your renders still need a
 > human look: use cmr as a second pair of eyes, not as the final authority.
 
@@ -918,7 +918,7 @@ is recorded in the report (`summary.mode`).
 | `cmr waive ...` | create waivers (section 12) |
 | `cmr doctor` | installation check (section 20) |
 | `cmr logs path\|tail\|collect` | diagnostic log (section 15) |
-| `cmr --version` | prints `cmr 0.2.1` |
+| `cmr --version` | prints `cmr 0.2.2` |
 
 `cmr probe` (shortened and some lines joined):
 
@@ -2952,7 +2952,7 @@ most left out here; paths shortened):
 
 ```
 cmr --version
-cmr 0.2.1
+cmr 0.2.2
 cmr doctor
 ffmpeg: /usr/bin/ffmpeg
 ffprobe: /usr/bin/ffprobe
